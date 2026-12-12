@@ -157,7 +157,7 @@ components:
     padding: "0 5px"
     height: "{spacing.bar}"
   tab-active:
-    backgroundColor: "{colors.bg}"
+    backgroundColor: "{colors.raised}"
     textColor: "{colors.fg}"
   title-bar:
     backgroundColor: "transparent"
