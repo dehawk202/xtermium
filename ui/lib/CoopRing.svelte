@@ -1,5 +1,5 @@
 <script lang="ts">
-  // A Terminal Co-op ring of up to three people, drawn as one (Coop.svelte lists a bigger one): the
+  // A Terminal Co-op ring of up to three people, drawn as one (Coop.svelte lists a bigger one, up to nine): the
   // owner in the middle and the others at its ends, each with their picture, their name and what
   // they send and receive a second clear of the ring, and packets going round while people are
   // connected, more and faster with the traffic. `onpick` (the owner's dialog) makes the others'

@@ -973,7 +973,12 @@ the preview in Settings › Appearance holds still while it is scrolled out of v
 A tab shared in a Terminal Co-op ring wears a small ring (8px, 2px stroke in `ok`) after its name;
 a tab shared with you is a `k-coop` tab. The ring's dialog is a 377px `Modal`: the passcode in
 `--t-xxl` mono, people asking to join as 21px round pictures (the first letter when there is none),
-and "End the ring" last, in `error`. Up to three people are drawn as a ring (`CoopRing.svelte`): a
+with Decline (flat), Watch only and the primary Approve beside each,
+and "End the ring" last, in `error`. Someone let in to watch has "(watching)" after their name. With no ring on,
+the dialog ends with Your computers: a row per reachable computer of the account (the desktop icon, its
+name, its system in `weak`, then "Open its tabs" for one this computer is paired with, else "Pair…", which
+opens a code field in the passcode's mono with Cancel and the primary Pair under the row). Settings shows
+the code a computer gives out as a `kbd` at `--t-xl`, 600, with the time it has left beside it. Up to three people are drawn as a ring (`CoopRing.svelte`): a
 flat ellipse with the owner's 34px picture in its middle, where everyone's connection meets, the
 second person's at its left end and the third's at its right, and clear of it (over it for the
 owner, under it for the others) their name (`--t`) and what they send and receive a second: two

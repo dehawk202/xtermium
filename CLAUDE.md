@@ -50,8 +50,16 @@ wiki, https://github.com/xtermium/xtermium/wiki. This file is how it's built and
   the `xtermium <command>` CLI (`src/cli.rs`) calling the same tools; website tabs are driven
   by scripts run through their own view (`web.rs` `page_*`, `web_*` tools; screenshots through
   WebView2 DevTools, Windows only),
-  **Terminal Co-op** (`src/coop.rs`: Pro people share tabs with up to two more over iroh, QUIC
-  with our own relay; the sync server only introduces them, see `docs/sync.md`. A shared tab's frames
+  **Terminal Co-op** (`src/coop.rs`: Pro people share tabs with up to eight more over iroh, QUIC
+  with our own relay; the sync server only introduces them, see `docs/sync.md`. The owner lets
+  someone in to type or only to watch (`view_only`, enforced by the owner's app in `may_drive`),
+  and the same star carries **reaching your own computer**: a computer with Settings › Account
+  and sync › "Let your other computers reach this one" stands by as the owner of a ring of its
+  own (`reach_keeper`, never while locked), and another computer of the account opens every tab
+  it runs once both ends have proved the account's data key (`prove`, `Msg::Proof`, protocol 6)
+  and the dialer is one paired with it, once, by a code it showed (`Msg::Pair`, `take_code`;
+  `reach.xtm` holds this computer's endpoint key and who it is paired with, the server's copy of
+  a pairing only ever removes one). A shared tab's frames
   are teed to a second sink, `Tab::share` in term.rs, rdp.rs and vnc.rs (a terminal's without the
   owner's selection: everyone selects on their own, a viewer's read by `Tab::pick`, and every
   selection travels as `Msg::Selected` for all windows to draw in the selecting person's ring

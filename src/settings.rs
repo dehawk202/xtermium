@@ -37,8 +37,9 @@ pub enum Cursor {
     Underline,
 }
 
-/// What `coop_idle` can be, in minutes: 1, 2 and 8 hours, a day, and never.
-pub const COOP_IDLE: [u32; 5] = [60, 120, 480, 1440, 0];
+/// What `coop_idle` can be, in minutes: 1, 2 and 8 hours, 1 and 3 days, a week, and never (a ring
+/// lasts a week at most: the server keeps it no longer).
+pub const COOP_IDLE: [u32; 7] = [60, 120, 480, 1440, 4320, 10080, 0];
 
 /// How finely, and how often, a shared website or BMC console's picture goes to a Terminal Co-op
 /// ring (coop.rs `shoot`): the owner's choice for every viewer.
@@ -168,6 +169,9 @@ pub struct Settings {
     /// A ring you started ends once you haven't touched the mouse or keyboard for this many
     /// minutes (`COOP_IDLE` has the choices); 0: never.
     pub coop_idle: u32,
+    /// This computer's tabs can be opened from the account's other computers (coop.rs `reach`).
+    /// Off unless turned on here: it never arrives with synced settings.
+    pub reach: bool,
     /// Ask before closing a tab whose connection is still up.
     pub confirm_close: bool,
     /// Reconnect SSH tabs whose connection dropped, a few times with growing waits.
@@ -473,6 +477,7 @@ impl Default for Settings {
             coop_button: true,
             coop_quality: Quality::Average,
             coop_idle: 120,
+            reach: false,
             confirm_close: true,
             auto_reconnect: true,
             restore_tabs: false,
@@ -559,8 +564,8 @@ impl Settings {
     }
 
     /// Copies the fields that belong to this device from `from`: the account and what it syncs,
-    /// automation, start at login and priority (a synced copy must not open a listener or change
-    /// the OS here), the default SSH password (passwords travel only with the saved logins), the
+    /// automation, being reachable from the account's other computers, start at login and priority
+    /// (a synced copy must not open a listener or change the OS here), the default SSH password (passwords travel only with the saved logins), the
     /// window's layout, the kept custom.css, what the background is (its own file), and the
     /// workspaces' own backgrounds.
     fn take_device_fields(&mut self, from: &Settings) {
@@ -570,6 +575,7 @@ impl Settings {
         self.sync_pro = from.sync_pro;
         (self.sync_settings, self.sync_backgrounds, self.sync_logins) = (from.sync_settings, from.sync_backgrounds, from.sync_logins);
         self.sync_ssh_keys = from.sync_ssh_keys;
+        self.reach = from.reach;
         self.ssh_keys_dir = from.ssh_keys_dir.clone();
         self.automation = from.automation;
         self.automation_port = from.automation_port;

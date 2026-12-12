@@ -202,6 +202,8 @@ export type Settings = {
   coop_quality: "low" | "average" | "high";
   /** Minutes away from the mouse and keyboard after which a ring you started ends; 0: never. */
   coop_idle: number;
+  /** This computer's tabs can be opened from your other computers. */
+  reach: boolean;
   confirm_close: boolean;
   auto_reconnect: boolean;
   restore_tabs: boolean;
@@ -584,11 +586,19 @@ export type Update = { version: string; newer: boolean; page: string; download: 
  *  wait for the owner's yes, "approved" once in, "kicked" when removed or turned down (only the owner
  *  sees those). `you`: this is you. `online`: their app is connected to the owner's now. `image` is
  *  a picture URL or null. */
-export type CoopMember = { id: string; name: string; image: string | null; state: string; owner?: boolean; you?: boolean; online?: boolean };
+export type CoopMember = { id: string; name: string; image: string | null; state: string; owner?: boolean; you?: boolean; online?: boolean; /** Let in to watch only. */ view_only?: boolean };
+/** A computer of yours that can be reached now (src/coop.rs `reach_devices`): `os` is "windows", "macos" or "linux";
+ *  `paired`: this computer was paired with it, so its tabs open without a code. */
+export type CoopComputer = { id: string; name: string; os: string; paired: boolean };
+/** Whether this computer can be reached (src/coop.rs `reach_status`): standing by, the computers that have its
+ *  tabs open, why not, the computers paired with it (`at`: when, unix seconds) and the pairing code it shows. */
+export type ReachStatus = { standing: boolean; guests: string[]; error: string; paired: { id: string; name: string; os: string; at: number }[]; code: { code: string; until: number } | null };
+/** A system as the lists name it. */
+export const OS_NAME: Record<string, string> = { windows: "Windows", macos: "macOS", linux: "Linux" };
 /** The ring you are in. `owner`: you started it; only then `passcode` is set, until `passcode_until`
  *  (unix seconds; 0 for a viewer). `state`: "open" for the owner; for a viewer "pending" (waiting for
  *  the owner's yes), "connecting", then "joined". */
-export type CoopRing = { id: string; passcode: string | null; passcode_until: number; owner: boolean; state: "open" | "pending" | "connecting" | "joined"; members: CoopMember[] };
+export type CoopRing = { id: string; passcode: string | null; passcode_until: number; owner: boolean; state: "open" | "pending" | "connecting" | "joined"; members: CoopMember[]; /** One account's computers, not a ring of people: the owner is the computer reached. */ reach?: boolean };
 /** A tab shared with you; `id` is its number at the owner (what coop_open_remote and coop_remote_* take as
  *  `ringTab`). "text": a terminal of `cols` × `rows` cells, shown with Terminal.svelte's decoder; "picture":
  *  Rdp.svelte's messages (`w` × `h` pixels; 0 until the picture's own size message arrives), and for a

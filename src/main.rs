@@ -863,7 +863,7 @@ async fn export_sessions(
 }
 
 /// This device's own settings, which a backup neither carries nor replaces: the sync sign-in and
-/// what it syncs, and the automation token.
+/// what it syncs, whether its other computers reach it, and the automation token.
 fn keep_device(to: &mut Settings, from: &Settings) {
     to.sync = from.sync;
     to.sync_token = from.sync_token.clone();
@@ -871,6 +871,7 @@ fn keep_device(to: &mut Settings, from: &Settings) {
     to.sync_pro = from.sync_pro;
     (to.sync_settings, to.sync_backgrounds, to.sync_logins) = (from.sync_settings, from.sync_backgrounds, from.sync_logins);
     to.sync_ssh_keys = from.sync_ssh_keys;
+    to.reach = from.reach;
     to.ssh_keys_dir = from.ssh_keys_dir.clone();
     to.automation_token = from.automation_token.clone();
 }
@@ -2047,6 +2048,7 @@ fn main() {
             support::setup(a.handle());
             std::thread::spawn(config::sweep_temp);
             instance::listen(a.handle().clone());
+            coop::reach_keeper(a.handle().clone());
             tray::setup(a)?;
             // The lock comes on after the minutes set without input (Settings › Security).
             let handle = a.handle().clone();
@@ -2198,6 +2200,14 @@ fn main() {
             coop::coop_refresh,
             coop::coop_passcode,
             coop::coop_approve,
+            coop::coop_view_only,
+            coop::reach_devices,
+            coop::reach_open,
+            coop::reach_pair,
+            coop::reach_pair_start,
+            coop::reach_pair_stop,
+            coop::reach_unpair,
+            coop::reach_status,
             coop::coop_decline,
             coop::coop_kick,
             coop::coop_rename,
@@ -2227,6 +2237,7 @@ fn main() {
         .expect("starting xtermium")
         .run(|h, e| {
             if let tauri::RunEvent::Exit = e {
+                coop::quitting();
                 // Closing tabs tells every backend to shut down (remote shells, RDP);
                 // give those background threads a moment before the process goes away.
                 let tabs = std::mem::take(&mut *h.state::<App>().tabs.lock().unwrap());

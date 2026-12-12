@@ -31,7 +31,7 @@
   import Credentials from "./lib/Credentials.svelte";
   import StatusBar from "./lib/StatusBar.svelte";
   import { _, N_, setLanguage } from "./lib/i18n.svelte";
-  import { app, boot, dismiss, guideDone, lastWorkspace, lock, lookOf, notify, saveStore, shortcut, stepWorkspace, tell, tip, toast, toasts, sessionId, sessionKey, siteIcon, syncNow, takeRestore, workspaceOp, type SyncSide } from "./lib/state.svelte";
+  import { app, boot, dismiss, guideDone, lastWorkspace, lock, lookOf, notify, saveStore, shortcut, standingBy, stepWorkspace, tell, tip, toast, toasts, sessionId, sessionKey, siteIcon, syncNow, takeRestore, workspaceOp, type SyncSide } from "./lib/state.svelte";
   import Terminal, { IGNORED } from "./lib/Terminal.svelte";
   import TitleBar from "./lib/TitleBar.svelte";
   import WorkspacePicker from "./lib/WorkspacePicker.svelte";
@@ -232,7 +232,7 @@
       return;
     }
     const key = nextKey++;
-    const share = !!from?.id && !!app.coop.ring?.owner && app.coop.shared.includes(from.id);
+    const share = !!from?.id && !!app.coop.ring?.owner && !standingBy() && app.coop.shared.includes(from.id);
     tabs.push({ key, session, id: 0, title: session.name, alive: true, broadcast: true, workspace: app.store.id, share });
     toPane(key);
     return key;
@@ -278,6 +278,8 @@
     tabs.push({ key, session, id: 0, title: r.title, alive: true, broadcast: false, workspace: app.store.id });
     const free = panes.indexOf(null);
     if (layout !== "tiles" && free >= 0) panes[free] = key;
+    // A computer of yours brings every tab it runs: they are in the strip, without a note each.
+    if (app.coop.ring?.reach) return;
     toast(_("{name} shared {title}.", { name: r.owner_name || _("Someone"), title: r.title }), panes.includes(key) ? undefined : { label: _("Show"), run: () => show(key) });
   }
 
@@ -1690,7 +1692,7 @@
              as a code editor stacks Accounts over Manage -->
         <Account onsettings={() => openSettings("sync")} />
         {#if app.coop.ring || (app.settings?.sync_token && (app.settings.coop_button || app.settings.sync_pro))}
-          <button class="flat icon-only" class:on={!!app.coop.ring} onclick={() => run("coop")} title={tip(_("Terminal Co-op"), "coop")} aria-label={_("Terminal Co-op")}><Icon name="group" size={21} /></button>
+          <button class="flat icon-only" class:on={!!app.coop.ring && (!standingBy() || app.coop.ring.members.length > 1)} onclick={() => run("coop")} title={tip(_("Terminal Co-op"), "coop")} aria-label={_("Terminal Co-op")}><Icon name="group" size={21} /></button>
         {/if}
         <button class="flat icon-only" class:on={app.showSettings} onclick={() => (app.showSettings = !app.showSettings)} title={tip(_("Settings"), "settings")} aria-label={_("Settings")}><Icon name="cog" size={21} /></button>
       </nav>
@@ -1794,7 +1796,7 @@
                 >
                   {#if t.alive}<SessionIcon icon={look.icon} size={15} still={look.still} />{:else}<Icon name="error" size={15} />{/if}
                   <span class="title">{titleOf(t)}</span>
-                  {#if t.id && app.coop.shared.includes(t.id)}<span class="shared" role="img" title={_("Shared with the ring")} aria-label={_("Shared with the ring")}></span>{/if}
+                  {#if t.id && app.coop.shared.includes(t.id)}{@const how = standingBy() ? _("Open on another computer of yours") : _("Shared with the ring")}<span class="shared" role="img" title={how} aria-label={how}></span>{/if}
                 </button>
               {/if}
               <button class="flat icon-only close" title={tip(_("Close"), "close-tab")} onclick={() => close(t.key)}><Icon name="x" size={15} /></button>
@@ -2149,7 +2151,7 @@
       <button disabled={!t || !!coopTab(t)} onclick={() => t && open(t.session)}><Icon name="copy" />{_("Duplicate tab")}{@render keys("duplicate-tab")}</button>
       <button disabled={!t || !detachable(t.session.kind)} onclick={() => detach(k)}><Icon name="log-out" />{_("Move to a new window")}{@render keys("detach-tab")}</button>
       <!-- Only the ring's owner shares: your own tabs, and not the kinds that can't be (the tooltip says why). -->
-      {#if t && app.coop.ring?.owner && !coopTab(t)}
+      {#if t && app.coop.ring?.owner && !standingBy() && !coopTab(t)}
         {@const on = app.coop.shared.includes(t.id)}
         {@const why = unshareable(t)}
         <button disabled={!t.id || (!on && !!why)} title={why || null} onclick={() => share(t, !on)}><Icon name="group" />{on ? _("Stop sharing") : _("Share with the ring")}</button>
