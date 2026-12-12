@@ -474,6 +474,11 @@ pub fn console(id: u32) -> Option<bool> {
     OPEN.lock().unwrap().get(&id).map(|o| o.kvm)
 }
 
+/// Every open website and BMC console tab.
+pub fn open_ids() -> Vec<u32> {
+    OPEN.lock().unwrap().keys().copied().collect()
+}
+
 /// The open BMC console tabs.
 pub fn consoles() -> Vec<u32> {
     OPEN.lock().unwrap().iter().filter(|(_, o)| o.kvm).map(|(&id, _)| id).collect()

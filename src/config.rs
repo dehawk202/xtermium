@@ -812,7 +812,7 @@ fn sweep(base: &Path) {
 static KEY: Mutex<Option<Key>> = Mutex::new(None);
 
 /// Encrypted files: `<name>.xtm` in the config dir.
-const FILES: [&str; 9] = ["sessions", "settings", "known", "tabs", "sync", "logins", "background", "automation-cert", "lock"];
+const FILES: [&str; 10] = ["sessions", "settings", "known", "tabs", "sync", "logins", "background", "automation-cert", "lock", "reach"];
 
 /// Every encrypted file there can be: `FILES`, and the workspaces' own backgrounds
 /// (`background-<workspace id>`, `Settings::background_of`).

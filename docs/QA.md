@@ -9,6 +9,20 @@ it went in an issue or a pull request, and remove the item once it has held up.
 
 Needs two (or three) Pro accounts on separate machines, joined in one ring through the relay.
 
+- A ring of more than three people (up to nine): seen here with two, on one computer, against a
+  local sync server and without the relay.
+- A person let in to watch only, and switched to typing and back: seen working between two
+  xtermiums on one computer; not through the relay, and not with a desktop someone watching
+  had control of.
+- A ring kept open for more than a day (its endpoints told to the server again every 6 hours,
+  the 3-day and 1-week idle choices, the server's 7-day limit).
+- Reaching your own computer (Settings › Account and sync): seen working between two xtermiums
+  on one computer holding the same data key, against a local sync server: listing, pairing by
+  the code, the proof, typing in a shell, disconnecting, the reached computer locking, turning
+  it off, starting a ring and quitting, and a pairing removed in the app and on the account page. Not yet between two real computers through the relay, not with remote
+  desktops, websites or BMC consoles (driven without an ask), not with two computers reaching
+  one at once, and not on macOS or Linux.
+
 - Shared selections: everyone selects on their own, and each selection is drawn in its
   person's ring colour in every window.
 - Copy and paste between members (sizes up to the limits on the wiki's Usage page), and a

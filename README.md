@@ -56,7 +56,7 @@ Every feature is free except two that need **Pro**, a hosted service: sync and T
 - **[Agents and scripts](https://github.com/xtermium/xtermium/wiki/AI-agents):** Claude Code, Codex and omp in tabs with their session history and a prompt per workspace, an MCP server and the `xtermium` command line.
 - **[Looks](https://github.com/xtermium/xtermium/wiki/Customization):** themes, colour schemes, fonts, backgrounds, your own shortcuts, 13 languages and `custom.css`.
 - **[Sync](https://github.com/xtermium/xtermium/wiki/Usage#sync)** (Pro): end-to-end encrypted, on every computer you sign in on.
-- **[Terminal Co-op](https://github.com/xtermium/xtermium/wiki/Usage#terminal-co-op)** (Pro): share tabs with up to two other people, straight between your computers.
+- **[Terminal Co-op](https://github.com/xtermium/xtermium/wiki/Usage#terminal-co-op)** (Pro): share tabs with up to eight other people, or open the tabs running on another computer of yours, straight between the computers.
 
 ![desktop-01 over VNC in one pane, htop on web-01 beside it](https://xtermium.com/assets/shots/split.webp)
 

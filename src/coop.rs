@@ -1,4 +1,4 @@
-//! Terminal Co-op: up to three people share tabs. The sync server only brings them together
+//! Terminal Co-op: up to nine people share tabs, the owner and eight more. The sync server only brings them together
 //! (docs/api.md "Co-op rings": a passcode, the owner's yes, each person's address); the tabs
 //! themselves travel between the apps over iroh, QUIC with hole punching and our own relay, end to
 //! end encrypted between the two NodeIds (the owner's side accepts only NodeIds the server lists as
@@ -12,6 +12,12 @@
 //! hands them unchanged to a Tauri channel, so `Terminal.svelte` and
 //! `Rdp.svelte` draw them with the decoders they have. The UI hears about everything through one
 //! `coop` event (`Payload`), at most 20 times a second.
+//!
+//! Reaching your own computer rides on the same star (`reach` further down): a computer with
+//! Settings › Account and sync › "Let your other computers reach this one" stands by as the owner of
+//! a ring of its own, and another computer of the same account opens every tab it runs. Nobody
+//! approves that by hand, so both ends prove they hold the account's data key (`prove`), which the
+//! server never has.
 //!
 //! ponytail: one ring per run at a time, and a viewer sees the owner's tabs at the owner's size
 //! (letterboxed); frames are not compressed in transit (an RDP picture is raw RGBA; compress it if
@@ -37,8 +43,8 @@ type Res<T> = Result<T, String>;
 
 const ALPN: &[u8] = b"xtermium/coop/1";
 const DEFAULT_RELAY: &str = "https://relay.xtermium.com";
-/// A ring holds the owner and two more.
-const MAX_PEERS: usize = 2;
+/// A ring holds the owner and eight more.
+const MAX_PEERS: usize = 8;
 
 const NEEDS_PRO: &str = "Terminal Co-op needs XTermium Pro. Subscribe at xtermium.com/#pricing.";
 const SIGN_IN: &str = "Sign in to use Terminal Co-op.";
@@ -68,12 +74,16 @@ const GONE_TAB: &str = "That tab isn't shared with you any more.";
 /// version, 2 copy and paste in terminal tabs (`Msg::Copy`, `Msg::Selection`, `Hands::Paste`), 3
 /// everyone's selection drawn for the ring (`Msg::Selected`), 4 one person at a time driving a
 /// shared desktop (`Msg::Control`, `Msg::Ask`), 5 everyone's clicks drawn for the ring
-/// (`Msg::Click`). An older app reads
+/// (`Msg::Click`), 6 the proof two computers of one account give each other and their pairing
+/// (`Msg::Proof`, `Msg::Pair`). An older app reads
 /// the Hello and ignores the byte, but drops the connection over a message it doesn't know, so
 /// those go only to an app that said 2 (`needs`).
-const WIRE: u8 = 5;
+const WIRE: u8 = 6;
 const HELLO_WAIT: Duration = Duration::from_secs(10);
 const PRO_EVERY: Duration = Duration::from_secs(5 * 60);
+/// How often a ring tells the server its endpoint again (`renew`): the relay lets an endpoint in for
+/// a day from when the server last heard of it, and a ring can last a week.
+const RENEW_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
 /// How often the owner's ring looks at how long the owner has been away (`idle_watch`).
 const IDLE_EVERY: Duration = Duration::from_secs(60);
 /// The UI hears of changes at most this often (20 Hz): cursors would flood it otherwise.
@@ -90,6 +100,8 @@ const KICKED: u32 = 1;
 const ENDED: u32 = 2;
 const REFUSED: u32 = 3;
 const LEFT: u32 = 4;
+/// A computer that isn't paired with the one it dialed, or gave a wrong pairing code.
+const UNPAIRED: u32 = 5;
 
 // ---- the wire: postcard messages behind a u32 length ----
 
@@ -224,6 +236,16 @@ pub enum Msg {
         row: i32,
         button: u8,
     },
+    /// After the Hello between two computers of one account (`reach`): proof that the sender holds
+    /// the account's data key, good for this connection only (`prove`; `WIRE` 6, last again).
+    Proof(Vec<u8>),
+    /// After the dialer's Proof: the code the computer to reach is showing, to pair with it this
+    /// once, or "" from a computer paired before; `os` is the dialer's system, for the list of
+    /// paired computers (`WIRE` 6).
+    Pair {
+        code: String,
+        os: String,
+    },
 }
 
 /// A cell of a shared text tab: stable row, column.
@@ -243,6 +265,7 @@ fn needs(m: &Msg) -> u8 {
         Msg::Selected { .. } => 3,
         Msg::Control { .. } | Msg::Ask { .. } => 4,
         Msg::Click { .. } => 5,
+        Msg::Proof(_) | Msg::Pair { .. } => 6,
         _ => 1,
     }
 }
@@ -339,6 +362,9 @@ struct ApiMember {
     state: String,
     #[serde(default)]
     node: Option<Node>,
+    /// The owner let this person in to watch: nothing they type, paste or click reaches a tab.
+    #[serde(default)]
+    view_only: bool,
 }
 
 #[derive(Deserialize)]
@@ -438,14 +464,16 @@ fn desktop_ok(ev: &rdp::Input) -> bool {
     }
 }
 
-/// Whether viewer `from` may drive a shared tab with `hands`. A terminal takes everyone's typing;
-/// a desktop's keys and pointer only the one viewer the owner gave control to (`Hosted::controller`),
-/// so two people never fight over one pointer. The owner's own input never comes this way.
-fn may_drive(controller: Option<&str>, from: &str, hands: &Hands) -> bool {
-    match hands {
-        Hands::Desktop(_) => controller == Some(from),
-        _ => true,
-    }
+/// Whether viewer `from` may drive a shared tab with `hands`. Someone let in to watch (`watching`)
+/// drives nothing. A terminal takes everyone else's typing; a desktop's keys and pointer only the
+/// one viewer the owner gave control to (`Hosted::controller`), so two people never fight over one
+/// pointer. The owner's own input never comes this way.
+fn may_drive(controller: Option<&str>, from: &str, hands: &Hands, watching: bool) -> bool {
+    !watching
+        && match hands {
+            Hands::Desktop(_) => controller == Some(from),
+            _ => true,
+        }
 }
 
 /// A user id is what the server made: letters, digits, `_` and `-`. Checked before it goes in a path.
@@ -482,15 +510,16 @@ async fn register(handle: &AppHandle, key: &SecretKey) -> Res<()> {
 }
 
 /// An endpoint with `key`, a key of its own for this ring, no discovery of any kind, and `mode`
-/// for relays. Only the owner listens; a viewer refuses everything that dials it.
-async fn bind(key: SecretKey, mode: RelayMode, listen: bool) -> Res<Endpoint> {
+/// for relays. Only the owner listens, for `listen` (a ring's protocol, or `REACH_ALPN`); a viewer
+/// refuses everything that dials it.
+async fn bind(key: SecretKey, mode: RelayMode, listen: Option<&[u8]>) -> Res<Endpoint> {
     // The newest relay protocol only: it ties the handshake to the relay's address (GHSA-6c8f-xpqm-ff3v).
     let mut b = Endpoint::builder(presets::Minimal)
         .secret_key(key)
         .relay_mode(mode)
         .min_relay_protocol_version(RelayProtocolVersion::V3);
-    if listen {
-        b = b.alpns(vec![ALPN.to_vec()]);
+    if let Some(alpn) = listen {
+        b = b.alpns(vec![alpn.to_vec()]);
     }
     b.bind().await.map_err(|e| format!("Co-op couldn't open a connection: {e}"))
 }
@@ -649,6 +678,8 @@ struct RingOut {
     state: &'static str,
     /// The owner first, then the others, those waiting and those removed too (an owner sees them).
     members: Vec<MemberOut>,
+    /// Not a ring of people but one account's computers (`reach`): the owner is the computer reached.
+    reach: bool,
 }
 
 #[derive(Serialize, Clone)]
@@ -663,6 +694,8 @@ struct MemberOut {
     you: bool,
     /// Their app is connected to the owner's now.
     online: bool,
+    /// Let in to watch only.
+    view_only: bool,
 }
 
 #[derive(Serialize, Clone)]
@@ -788,10 +821,15 @@ struct Ring {
     handle: AppHandle,
     id: String,
     owner: bool,
+    /// One account's computers, not a ring of people (`reach`): no passcode, no server ring, every
+    /// tab shared, and whoever is let in has proved the account's data key.
+    reach: bool,
     ep: Endpoint,
     /// Pro as last seen (when the ring started, then every 5 minutes): new people are let in only while it holds.
     pro: AtomicBool,
     over: AtomicBool,
+    /// When the server last heard of this ring's endpoint (`renew`).
+    renewed: Mutex<std::time::Instant>,
     changed: Notify,
     st: Mutex<State>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
@@ -837,14 +875,16 @@ fn parse<T: serde::de::DeserializeOwned>(v: serde_json::Value) -> Res<T> {
 impl Ring {
     /// The owner's ring starts "open" with Pro vouched for (the caller checked it); a viewer's
     /// waits for the owner's yes.
-    fn new(handle: AppHandle, id: String, owner: bool, ep: Endpoint, me: Person, host: Person) -> Arc<Self> {
+    fn new(handle: AppHandle, id: String, owner: bool, reach: bool, ep: Endpoint, me: Person, host: Person) -> Arc<Self> {
         Arc::new(Self {
             handle,
             id,
             owner,
+            reach,
             ep,
             pro: AtomicBool::new(owner),
             over: AtomicBool::new(false),
+            renewed: Mutex::new(std::time::Instant::now()),
             changed: Notify::new(),
             st: Mutex::new(State {
                 stage: if owner { "open" } else { "pending" },
@@ -901,6 +941,7 @@ impl Ring {
             owner: true,
             you: self.owner,
             online: true,
+            view_only: false,
         }];
         for m in st.members.iter().filter(|m| m.id != st.host.id) {
             members.push(MemberOut {
@@ -911,6 +952,7 @@ impl Ring {
                 owner: false,
                 you: !self.owner && m.id == st.me.id,
                 online: st.peers.contains_key(&m.id) || (!self.owner && st.link.is_some()),
+                view_only: m.view_only,
             });
         }
         let (passcode, passcode_until) = st.passcode.clone().map_or((None, 0), |(c, u)| (Some(c), u));
@@ -947,6 +989,7 @@ impl Ring {
                 owner: self.owner,
                 state: st.stage,
                 members,
+                reach: self.reach,
             }),
             shared: st.hosted.keys().copied().collect(),
             remote: st
@@ -1017,6 +1060,15 @@ impl Ring {
         self.tasks.lock().unwrap().iter().for_each(JoinHandle::abort);
         let ep = self.ep.clone();
         spawn(async move { ep.close().await });
+        // A computer that stood by is off the account's list at once, however it stopped (turned
+        // off, locked, a ring started here): its endpoint is gone, so nobody should dial it. If
+        // the server doesn't hear, it drops the entry itself three minutes on.
+        if self.reach && self.owner {
+            let (handle, path) = (self.handle.clone(), format!("/v1/coop/devices/{}", self.id));
+            spawn(async move {
+                let _ = call(&handle, reqwest::Method::DELETE, &path, None).await;
+            });
+        }
     }
 
     /// Tells the UI whenever something changed, at most 20 times a second.
@@ -1083,6 +1135,19 @@ impl Ring {
 
     /// One viewer's connection from its Hello to its end.
     async fn greet(self: &Arc<Self>, conn: &Connection) -> Res<()> {
+        let (send, recv, person, wire) = if self.reach {
+            match self.admit_own(conn).await? {
+                Some(let_in) => let_in,
+                None => return Ok(()),
+            }
+        } else {
+            self.admit_member(conn).await?
+        };
+        self.host_peer(conn, send, recv, person, wire).await
+    }
+
+    /// A ring's opening: the Hello of a person the server lists as approved, from their address.
+    async fn admit_member(self: &Arc<Self>, conn: &Connection) -> Res<(SendStream, RecvStream, Person, u8)> {
         let node = conn.remote_id().to_string();
         if !self.pro.load(Relaxed) {
             return Err(NEEDS_PRO.into());
@@ -1095,10 +1160,21 @@ impl Ring {
             let _ = self.fetch_members().await;
         }
         let members = self.st().members.clone();
-        let (send, mut recv, hello) = open_host(conn, &self.hello(), |h| admit(&members, &node, h).map(|_| ())).await?;
+        let (send, recv, hello) = open_host(conn, &self.hello(), |h| admit(&members, &node, h).map(|_| ())).await?;
         let m = admit(&members, &node, &hello)?.clone();
-        let person = Person { id: m.id, name: m.name, image: m.image };
+        Ok((send, recv, Person { id: m.id, name: m.name, image: m.image }, hello.wire))
+    }
 
+    /// A let-in viewer's connection until it ends: they get every shared tab, and what they send is
+    /// theirs (`on_peer`).
+    async fn host_peer(
+        self: &Arc<Self>,
+        conn: &Connection,
+        send: SendStream,
+        mut recv: RecvStream,
+        person: Person,
+        wire: u8,
+    ) -> Res<()> {
         let ctl = control_writer(send);
         let shares = {
             let mut st = self.st();
@@ -1110,7 +1186,7 @@ impl Ring {
                 conn: conn.clone(),
                 ctl: ctl.clone(),
                 queues: HashMap::new(),
-                wire: hello.wire,
+                wire,
             };
             let tabs: Vec<ShareInfo> = st.hosted.values().map(|h| h.info.clone()).collect();
             for info in &tabs {
@@ -1119,6 +1195,17 @@ impl Ring {
             // The same person coming back (the network changed) replaces their old connection.
             if let Some(old) = st.peers.insert(person.id.clone(), peer) {
                 old.conn.close(REFUSED.into(), b"replaced");
+            }
+            // No server lists one account's computers as members: the one connected is the list.
+            if self.reach && !st.members.iter().any(|m| m.id == person.id) {
+                st.members.push(ApiMember {
+                    id: person.id.clone(),
+                    name: person.name.clone(),
+                    image: None,
+                    state: "approved".into(),
+                    node: None,
+                    view_only: false,
+                });
             }
             tabs
         };
@@ -1139,6 +1226,9 @@ impl Ring {
         for (tab, user_id) in held {
             self.give(&person.id, Msg::Control { tab, user_id });
         }
+        if self.reach {
+            self.open_all().await;
+        }
         self.notify();
 
         let stable = conn.stable_id();
@@ -1148,6 +1238,9 @@ impl Ring {
         let mut st = self.st();
         if st.peers.get(&person.id).is_some_and(|p| p.conn.stable_id() == stable) {
             st.peers.remove(&person.id);
+            if self.reach {
+                st.members.retain(|m| m.id != person.id);
+            }
             st.cursors.retain(|(_, u), _| *u != person.id);
             let gone: Vec<_> = st.peers.values().map(|p| p.ctl.clone()).collect();
             let tabs: Vec<u32> = st.hosted.keys().copied().collect();
@@ -1169,6 +1262,9 @@ impl Ring {
             let mut st = self.st();
             if !user.is_empty() && !st.peers.contains_key(user) {
                 return Err("That person isn't connected to the ring.".into());
+            }
+            if st.members.iter().any(|m| m.id == user && m.view_only) {
+                return Err("That person is in the ring to watch. Let them type first.".into());
             }
             let h = st.hosted.get_mut(&tab).ok_or("That tab isn't shared.")?;
             if h.info.kind != Shape::Picture {
@@ -1193,8 +1289,16 @@ impl Ring {
     /// Viewer `user` asks for control of desktop `tab` (`want`), or gives it back or withdraws the
     /// ask. The owner's window shows the ask; giving it back needs no yes.
     fn asked(&self, tab: u32, user: &str, want: bool) {
+        // Your own other computer needs nobody's yes (and nobody may be here to give it).
+        if self.reach && want {
+            let _ = self.control(tab, user);
+            return;
+        }
         let holds = {
             let mut st = self.st();
+            if want && st.members.iter().any(|m| m.id == user && m.view_only) {
+                return;
+            }
             let Some(h) = st.hosted.get(&tab).filter(|h| h.info.kind == Shape::Picture) else { return };
             let holds = h.controller.as_deref() == Some(user);
             if want && !holds {
@@ -1404,11 +1508,14 @@ impl Ring {
         if crate::lock::is_locked() {
             return;
         }
-        let controller = match self.st().hosted.get(&tab) {
-            Some(h) => h.controller.clone(),
-            None => return,
+        let (controller, watching) = {
+            let st = self.st();
+            match st.hosted.get(&tab) {
+                Some(h) => (h.controller.clone(), st.members.iter().any(|m| m.id == from && m.view_only)),
+                None => return,
+            }
         };
-        if !may_drive(controller.as_deref(), from, &hands) {
+        if !may_drive(controller.as_deref(), from, &hands, watching) {
             return;
         }
         // A website or BMC console tab: its view takes the input (web.rs), not a tab of `tabs`.
@@ -1627,6 +1734,7 @@ impl Ring {
     async fn watch(self: Arc<Self>) {
         loop {
             tokio::time::sleep(PRO_EVERY).await;
+            self.renew().await;
             let Ok(t) = token(&self.handle) else {
                 return self.finish(Some("signed-out"), "You were signed out, so the ring ended.");
             };
@@ -1659,10 +1767,29 @@ impl Ring {
                 let long = match minutes {
                     60 => "an hour".to_string(),
                     1440 => "a day".to_string(),
+                    10080 => "a week".to_string(),
+                    m if m % 1440 == 0 => format!("{} days", m / 1440),
                     m => format!("{} hours", m / 60),
                 };
                 return self.finish(Some("idle"), &format!("The ring ended because you were away for {long}."));
             }
+        }
+    }
+
+    /// Tells the server this ring's endpoint again once it is due (`RENEW_EVERY`), so the relay
+    /// still lets it in after a network change days into the ring. A miss is tried again next time.
+    async fn renew(&self) {
+        let due = {
+            let mut at = self.renewed.lock().unwrap();
+            let due = at.elapsed() >= RENEW_EVERY;
+            if due {
+                *at = std::time::Instant::now();
+            }
+            due
+        };
+        if due {
+            let body = serde_json::json!({ "id": self.ep.id().to_string() });
+            let _ = call(&self.handle, reqwest::Method::POST, "/v1/coop/node", Some(body)).await;
         }
     }
 
@@ -1672,6 +1799,7 @@ impl Ring {
     async fn follow(self: Arc<Self>) {
         let mut tried = false;
         loop {
+            self.renew().await;
             let polled = call(&self.handle, reqwest::Method::GET, &format!("/v1/coop/join/{}", self.id), None).await;
             let join = match polled
                 .map_err(|e| (later(&e), said(&e)))
@@ -1850,7 +1978,7 @@ impl Ring {
                     }
                 }
                 Msg::Kicked => return self.finish(Some("kicked"), "The owner removed you from the ring."),
-                Msg::Ended => return self.finish(Some("ended"), "The owner ended the ring."),
+                Msg::Ended => return self.finish(Some("ended"), &self.ended()),
                 _ => {}
             }
         }
@@ -1859,8 +1987,28 @@ impl Ring {
         }
         match close_code(&conn).await {
             Some(KICKED) => self.finish(Some("kicked"), "The owner removed you from the ring."),
-            Some(ENDED) => self.finish(Some("ended"), "The owner ended the ring."),
+            Some(ENDED) => self.finish(Some("ended"), &self.ended()),
+            // The pairing was removed, there or on the account page: this end forgets it too.
+            Some(UNPAIRED) if self.reach => {
+                let (id, name) = (self.id.clone(), self.st().host.name.clone());
+                let _ = Own::edit(|own| own.host.retain(|p| p.id != id));
+                self.finish(Some("unpaired"), &format!("{name} no longer lets this computer in: the pairing was removed. Pair them again to open its tabs."))
+            }
+            _ if self.reach => {
+                let name = self.st().host.name.clone();
+                self.finish(Some("lost"), &format!("The connection to {name} was lost."))
+            }
             _ => self.finish(Some("lost"), "The connection to the ring was lost."),
+        }
+    }
+
+    /// Why the other end closed it, for the person: a ring's owner ended it, or your own computer
+    /// stopped standing by (it was locked, or reaching it was turned off there).
+    fn ended(&self) -> String {
+        if self.reach {
+            format!("{} can't be reached any more: its xtermium was locked or closed, or reaching it was turned off.", self.st().host.name)
+        } else {
+            "The owner ended the ring.".into()
         }
     }
 
@@ -1870,6 +2018,12 @@ impl Ring {
         if let Some(c) = channel.as_ref().and_then(|c| c.lock().unwrap().clone()) {
             let _ = c.send(InvokeResponseBody::Raw(bytes));
         }
+    }
+
+    /// The owner let us in to watch only (a viewer's side; the server's list says so).
+    fn watching(&self) -> bool {
+        let st = self.st();
+        st.members.iter().any(|m| m.id == st.me.id && m.view_only)
     }
 
     /// Something to the owner, if we are connected and their app can read it.
@@ -1972,9 +2126,24 @@ pub fn resized(id: u32, cols: usize, rows: usize) {
 
 // ---- commands ----
 
+/// The ring you started. Standing by for your own computers (`reach`) is not one: nothing of a
+/// ring's (a passcode, people to let in, tabs picked to share) applies to it.
 fn host() -> Res<Arc<Ring>> {
-    let r = current().ok_or(NO_RING)?;
+    let r = current().filter(|r| !(r.reach && r.owner)).ok_or(NO_RING)?;
     if r.owner { Ok(r) } else { Err(NOT_OWNER.into()) }
+}
+
+/// Makes room for a ring to start or join: there is none, or only this computer standing by to be
+/// reached, which steps aside (`reach_keeper` stands by again once the ring is over).
+fn make_room() -> Res<()> {
+    match current() {
+        None => Ok(()),
+        Some(r) if r.reach && r.owner => {
+            r.finish(None, "");
+            Ok(())
+        }
+        Some(_) => Err(IN_RING.into()),
+    }
 }
 
 fn viewer() -> Res<Arc<Ring>> {
@@ -1985,15 +2154,16 @@ fn viewer() -> Res<Arc<Ring>> {
 #[tauri::command]
 pub async fn coop_create(handle: AppHandle) -> Res<Payload> {
     let _one = BUSY.lock().await;
-    if current().is_some() {
+    if current().is_some_and(|r| !(r.reach && r.owner)) {
         return Err(IN_RING.into());
     }
     let t = token(&handle)?;
     let account = sync::account("", &t).await.map_err(crate::fail)?;
     needs_pro(&account.pro)?;
+    make_room()?;
     let key = SecretKey::generate();
     register(&handle, &key).await?;
-    let ep = bind(key, relay()?, true).await?;
+    let ep = bind(key, relay()?, Some(ALPN)).await?;
     let made = async {
         let node = node_of(&ep).await;
         let v = call(&handle, reqwest::Method::POST, "/v1/coop/rings", Some(serde_json::json!({ "node": node })))
@@ -2017,7 +2187,7 @@ pub async fn coop_create(handle: AppHandle) -> Res<Payload> {
         }
     };
     let me = info.owner.clone();
-    let ring = Ring::new(handle, id, true, ep, me, info.owner);
+    let ring = Ring::new(handle, id, true, false, ep, me, info.owner);
     {
         let mut st = ring.st();
         st.passcode = Some((code, until));
@@ -2121,7 +2291,7 @@ pub async fn coop_passcode() -> Res<Payload> {
     Ok(ring.payload())
 }
 
-async fn decide(user: &str, state: &str) -> Res<Payload> {
+async fn decide(user: &str, state: &str, view_only: Option<bool>) -> Res<Payload> {
     let ring = host()?;
     if !id_ok(user) {
         return Err("That person isn't in the ring.".into());
@@ -2130,29 +2300,44 @@ async fn decide(user: &str, state: &str) -> Res<Payload> {
         return Err(NEEDS_PRO.into());
     }
     let path = format!("/v1/coop/rings/{}/members/{user}", ring.id);
-    call(&ring.handle, reqwest::Method::POST, &path, Some(serde_json::json!({ "state": state })))
-        .await
-        .map_err(|e| said(&e))?;
+    let mut body = serde_json::json!({ "state": state });
+    if let Some(v) = view_only {
+        body["view_only"] = v.into();
+    }
+    call(&ring.handle, reqwest::Method::POST, &path, Some(body)).await.map_err(|e| said(&e))?;
     let _ = ring.fetch_members().await;
     Ok(ring.payload())
 }
 
-/// Lets in a person who asked (the server refuses a fourth person).
+/// Lets in a person who asked (the server refuses a tenth person), to type and click like
+/// everyone, or with `view_only` only to watch.
 #[tauri::command]
-pub async fn coop_approve(user: String) -> Res<Payload> {
-    decide(&user, "approved").await
+pub async fn coop_approve(user: String, view_only: Option<bool>) -> Res<Payload> {
+    decide(&user, "approved", Some(view_only.unwrap_or(false))).await
+}
+
+/// Switches a person in the ring between watching (`on`) and typing. Someone set to watch gives
+/// back the desktops they drove, and their asks for control are dropped.
+#[tauri::command]
+pub async fn coop_view_only(user: String, on: bool) -> Res<Payload> {
+    decide(&user, "approved", Some(on)).await?;
+    let ring = host()?;
+    if on {
+        ring.gone(&user);
+    }
+    Ok(ring.payload())
 }
 
 /// Turns down a person who asked; they can ask again with the passcode, and only the owner's yes lets them in.
 #[tauri::command]
 pub async fn coop_decline(user: String) -> Res<Payload> {
-    decide(&user, "kicked").await
+    decide(&user, "kicked", None).await
 }
 
 /// Removes a person from the ring: their connection closes, and they're back only if they ask again and the owner says yes.
 #[tauri::command]
 pub async fn coop_kick(user: String) -> Res<Payload> {
-    let payload = decide(&user, "kicked").await?;
+    let payload = decide(&user, "kicked", None).await?;
     let ring = host()?;
     let peer = ring.st().peers.remove(&user);
     if let Some(p) = peer {
@@ -2252,8 +2437,11 @@ pub async fn coop_end() -> Res<()> {
     let path =
         if ring.owner { format!("/v1/coop/rings/{}", ring.id) } else { format!("/v1/coop/rings/{}/leave", ring.id) };
     let method = if ring.owner { reqwest::Method::DELETE } else { reqwest::Method::POST };
-    // Whatever the server says, this side is done: the person asked to stop.
-    let _ = call(&ring.handle, method, &path, None).await;
+    // Whatever the server says, this side is done: the person asked to stop. The server keeps no
+    // ring for one's own computers, so there it hears nothing.
+    if !ring.reach {
+        let _ = call(&ring.handle, method, &path, None).await;
+    }
     ring.finish(None, "");
     Ok(())
 }
@@ -2309,12 +2497,10 @@ pub async fn coop_click(tab: u32, col: i32, row: i32, button: u8) -> Res<()> {
 pub async fn coop_join(handle: AppHandle, passcode: String) -> Res<Payload> {
     let code = clean_passcode(&passcode)?;
     let _one = BUSY.lock().await;
-    if current().is_some() {
-        return Err(IN_RING.into());
-    }
+    make_room()?;
     let key = SecretKey::generate();
     register(&handle, &key).await?;
-    let ep = bind(key, relay()?, false).await?;
+    let ep = bind(key, relay()?, None).await?;
     let asked = async {
         let node = node_of(&ep).await;
         let body = serde_json::json!({ "passcode": code, "node": node });
@@ -2334,7 +2520,7 @@ pub async fn coop_join(handle: AppHandle, passcode: String) -> Res<Payload> {
         }
     };
     let nobody = Person { id: String::new(), name: String::new(), image: None };
-    let ring = Ring::new(handle, id, false, ep, nobody.clone(), nobody);
+    let ring = Ring::new(handle, id, false, false, ep, nobody.clone(), nobody);
     ring.keep(spawn(ring.clone().follow()));
     ring.keep(spawn(ring.clone().emitter()));
     *CURRENT.lock().unwrap() = Some(ring.clone());
@@ -2375,7 +2561,12 @@ pub fn coop_close_remote(ring_tab: u32, channel: u32) {
     }
 }
 
+/// What you type, paste or click in a remote tab, on its way to the owner. Nothing while the owner
+/// has you watching: their app drops it anyway (`may_drive`), so it isn't sent.
 fn hands(ring_tab: u32, input: Hands) -> Res<()> {
+    if viewer()?.watching() {
+        return Ok(());
+    }
     to_tab(ring_tab, Msg::Input { tab: ring_tab, input })
 }
 
@@ -2476,7 +2667,7 @@ pub async fn coop_remote_input(ring_tab: u32, ev: rdp::Input) -> Res<()> {
         let st = ring.st();
         st.remote.get(&ring_tab).is_some_and(|r| r.controller == st.me.id)
     };
-    if !mine {
+    if !mine || ring.watching() {
         return Ok(());
     }
     hands(ring_tab, Hands::Desktop(serde_json::to_vec(&ev).map_err(|e| e.to_string())?))
@@ -2487,6 +2678,9 @@ pub async fn coop_remote_input(ring_tab: u32, ev: rdp::Input) -> Res<()> {
 #[tauri::command]
 pub async fn coop_ask_control(ring_tab: u32, want: bool) -> Res<()> {
     let ring = viewer()?;
+    if want && ring.watching() {
+        return Err("The owner let you in to watch, so there is no control to ask for.".into());
+    }
     let me = {
         let mut st = ring.st();
         if !st.remote.contains_key(&ring_tab) {
@@ -2506,6 +2700,702 @@ pub async fn coop_ask_control(ring_tab: u32, want: bool) -> Res<()> {
     }
     ring.notify();
     sent
+}
+
+// ---- reaching your own computer ----
+//
+// A computer told to (Settings › Account and sync) stands by: it keeps an endpoint open and tells
+// the server its address every minute (docs/sync.md "Reachable computers"). Another computer of
+// the account lists those and dials one. Nobody is at the computer reached to say yes, so three
+// things stand in for that: both ends prove the account's data key, the dialer is a computer that
+// was paired with this one, once, by a code this one showed (`Own`, `take_code`), and the server
+// still lists that pairing (the account page removes one). The computer reached is the owner of
+// a ring of its own (`Ring::reach`), with every tab it runs shared while someone is connected, so
+// everything a ring's viewer can do works there.
+
+const REACH_ALPN: &[u8] = b"xtermium/reach/1";
+/// What the computer reached is called in its ring: there is one, so its id is fixed.
+const REACH_HOST: &str = "reach-host";
+/// How often standing by looks at the setting, the lock and the tabs that are open.
+const REACH_LOOK: Duration = Duration::from_secs(5);
+/// How often a computer standing by tells the server its address (it is listed for 3 minutes).
+const REACH_BEAT: Duration = Duration::from_secs(60);
+const REACH_REFUSED: &str =
+    "That computer didn't let this one in. Both need the same account and its synced data (Settings › Account and sync).";
+const NOT_PAIRED: &str = "This computer isn't paired with that one. Pair them first: the computer to reach shows a code in Settings › Account and sync.";
+const WRONG_CODE: &str = "That code isn't right, or it has run out. Ask for a new one on the computer to reach.";
+/// How long a pairing code works, and how many wrong ones it survives.
+const CODE_FOR: Duration = Duration::from_secs(10 * 60);
+const CODE_TRIES: u8 = 5;
+/// Computers that may be paired with one computer (the server holds the same line).
+const MAX_PAIRED: usize = 8;
+
+/// A computer this one is paired with.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Paired {
+    /// Its endpoint id, the same every time (`Own::key` there).
+    id: String,
+    name: String,
+    os: String,
+    /// When they were paired, in seconds since 1970.
+    at: u64,
+}
+
+/// This computer's own part in reaching, `reach.xtm`, on this device only (never synced, in no
+/// backup): the key its endpoint always has, so a paired computer knows it again, and who it is
+/// paired with. Only a pairing adds to the lists, never anything the server says.
+#[derive(Serialize, Deserialize, Default)]
+struct Own {
+    /// The endpoint's secret key, hex.
+    #[serde(default)]
+    key: String,
+    /// Computers that may open this one's tabs: paired here, by a code this one showed.
+    #[serde(default)]
+    guest: Vec<Paired>,
+    /// Computers whose tabs this one may open: where its code was typed.
+    #[serde(default)]
+    host: Vec<Paired>,
+}
+
+/// One change of `reach.xtm` at a time.
+static OWN: Mutex<()> = Mutex::new(());
+
+impl Own {
+    fn load() -> Self {
+        crate::config::read("reach", &[], |_| Ok(String::new())).ok().and_then(|t| toml::from_str(&t).ok()).unwrap_or_default()
+    }
+
+    /// Reads, changes and stores the file in one go.
+    fn edit<R>(f: impl FnOnce(&mut Own) -> R) -> Res<R> {
+        let _one = OWN.lock().unwrap();
+        let mut own = Own::load();
+        let out = f(&mut own);
+        let text = toml::to_string(&own).map_err(|e| e.to_string())?;
+        crate::config::write("reach", &text).map_err(|e| e.to_string())?;
+        Ok(out)
+    }
+
+    /// This computer's endpoint key, made the first time it is asked for.
+    fn key() -> Res<SecretKey> {
+        let parse = |hex: &str| {
+            let bytes: [u8; 32] = crate::vault::unhex(hex).ok()?.try_into().ok()?;
+            Some(SecretKey::from_bytes(&bytes))
+        };
+        if let Some(k) = parse(&Own::load().key) {
+            return Ok(k);
+        }
+        Own::edit(|own| {
+            parse(&own.key).unwrap_or_else(|| {
+                let k = SecretKey::generate();
+                own.key = crate::vault::hex(&k.to_bytes());
+                k
+            })
+        })
+    }
+}
+
+/// A pairing code being shown: the code, until when it works, and the wrong tries it has left.
+struct Code {
+    code: String,
+    until: std::time::Instant,
+    tries: u8,
+}
+
+/// Whether `typed` is the code being shown, used up by a yes: one code pairs one computer. An
+/// empty one (a computer that thinks it is paired) costs no try; a wrong one does, and the last
+/// try takes the code away, so eight characters can't be guessed at leisure.
+fn take_code(open: &mut Option<Code>, typed: &str, now: std::time::Instant) -> bool {
+    let Some(c) = open else { return false };
+    if now >= c.until {
+        *open = None;
+        return false;
+    }
+    if typed.is_empty() {
+        return false;
+    }
+    if crate::automation::same(typed.as_bytes(), c.code.as_bytes()) {
+        *open = None;
+        return true;
+    }
+    c.tries = c.tries.saturating_sub(1);
+    if c.tries == 0 {
+        *open = None;
+    }
+    false
+}
+
+/// This computer's system, as the server and the lists name it.
+fn this_os() -> &'static str {
+    std::env::consts::OS
+}
+
+/// The key both ends prove they hold: the account's data key, which every synced computer of an
+/// account has and the server never does, through SHA-256 with a label of its own, so a proof says
+/// nothing that helps open a file.
+fn reach_key() -> Res<crate::vault::Key> {
+    use sha2::{Digest, Sha256};
+    let data = crate::config::key().map_err(|_| "xtermium's data is locked.".to_string())?;
+    let mut h = Sha256::new();
+    h.update(b"xtermium reach 1");
+    h.update(data);
+    let mut key = [0u8; 32];
+    key.copy_from_slice(&h.finalize());
+    Ok(key)
+}
+
+/// What a proof is bound to: the side giving it and the two endpoints of this very connection
+/// (QUIC has checked both keys), so one is no use on another connection, or sent back.
+fn bound(side: &str, host: &str, guest: &str) -> String {
+    format!("reach 1 {side} {host} {guest}")
+}
+
+/// Proof of `key` for one side of one connection: nothing, sealed under it with `bound` as the
+/// associated data (the tag is the proof; a fresh nonce each time).
+fn prove(key: &crate::vault::Key, side: &str, host: &str, guest: &str) -> Vec<u8> {
+    crate::vault::seal(key, &bound(side, host, guest), b"")
+}
+
+fn proves(key: &crate::vault::Key, side: &str, host: &str, guest: &str, proof: &[u8]) -> bool {
+    proof.len() <= 256 && crate::vault::open(key, &bound(side, host, guest), proof).is_ok_and(|p| p.is_empty())
+}
+
+/// What a computer reaching another is called in that ring: its endpoint's id, shortened. Both
+/// ends work it out from the connection, so neither takes the other's word for it.
+fn reach_id(node: &str) -> String {
+    format!("reach-{}", node.chars().filter(char::is_ascii_alphanumeric).take(16).collect::<String>())
+}
+
+/// This computer's name, as the other end shows it.
+fn this_computer() -> String {
+    Some(line(&sync::this_device().0)).filter(|n| !n.is_empty()).unwrap_or_else(|| "A computer".into())
+}
+
+/// Standing by, as Settings shows it: why it isn't (the server's sentence, say), and since when
+/// the next try and the next word to the server wait.
+struct Standing {
+    error: String,
+    retry: Option<std::time::Instant>,
+    beat: Option<std::time::Instant>,
+    /// The pairing code Settings is showing, if any (`reach_pair_start`).
+    code: Option<Code>,
+}
+static STANDING: Mutex<Standing> = Mutex::new(Standing { error: String::new(), retry: None, beat: None, code: None });
+
+/// Keeps this computer reachable while Settings › Account and sync says so (main.rs starts it,
+/// once). It stands by only while signed in, with the data open and xtermium unlocked: a locked
+/// xtermium shows its tabs to nobody, the person at it or the one reaching it.
+pub fn reach_keeper(handle: AppHandle) {
+    spawn(async move {
+        loop {
+            reach_look(&handle).await;
+            tokio::time::sleep(REACH_LOOK).await;
+        }
+    });
+}
+
+async fn reach_look(handle: &AppHandle) {
+    let asked = {
+        let app = handle.state::<App>();
+        let s = app.settings.lock().unwrap();
+        s.reach && !s.sync_token.trim().is_empty()
+    };
+    let wanted = asked && !crate::lock::is_locked() && crate::config::key().is_ok();
+    let now = std::time::Instant::now();
+    match current() {
+        Some(ring) if ring.reach && ring.owner => {
+            if !wanted {
+                STANDING.lock().unwrap().code = None;
+                return ring.finish(None, "");
+            }
+            ring.open_all().await;
+            if STANDING.lock().unwrap().beat.is_some_and(|at| at > now) {
+                return;
+            }
+            STANDING.lock().unwrap().beat = Some(now + REACH_BEAT);
+            // The server away is no reason to stop; its no is (Pro ended, signed out elsewhere).
+            if let Err(e) = reach_tell(handle, &ring.ep).await
+                && !later(&e)
+            {
+                ring.finish(None, "");
+                let mut st = STANDING.lock().unwrap();
+                (st.error, st.retry, st.code) = (said(&e), Some(now + PRO_EVERY), None);
+                return;
+            }
+            // A pairing removed on the account page is gone here too, and whoever it let in is out.
+            if let Ok(listed) = pairs_of(handle, &ring.id).await {
+                ring.keep_paired(&listed);
+            }
+        }
+        None if wanted => {
+            if STANDING.lock().unwrap().retry.is_some_and(|at| at > now) {
+                return;
+            }
+            let stood = reach_stand(handle).await;
+            let mut st = STANDING.lock().unwrap();
+            match stood {
+                Ok(()) => (st.error, st.retry, st.beat) = (String::new(), None, Some(now + REACH_BEAT)),
+                // The server's own no (Pro) is asked again in five minutes, anything else in half a one.
+                Err((e, away)) => {
+                    (st.error, st.retry) = (e, Some(now + if away { Duration::from_secs(30) } else { PRO_EVERY }))
+                }
+            }
+        }
+        _ => {
+            if !asked {
+                let mut st = STANDING.lock().unwrap();
+                (st.error, st.retry) = (String::new(), None);
+            }
+        }
+    }
+}
+
+/// xtermium is quitting (main.rs `RunEvent::Exit`): a computer standing by goes off the account's
+/// list now, not three minutes on. Two seconds at most: quitting never waits on a server.
+pub fn quitting() {
+    let Some(ring) = current().filter(|r| r.reach && r.owner) else { return };
+    let path = format!("/v1/coop/devices/{}", ring.id);
+    tauri::async_runtime::block_on(async {
+        let gone = call(&ring.handle, reqwest::Method::DELETE, &path, None);
+        let _ = tokio::time::timeout(Duration::from_secs(2), gone).await;
+    });
+}
+
+/// Tells the server where this computer is: it is listed for the account's other computers, and
+/// the relay keeps letting its endpoint in (`POST /v1/coop/devices`; needs Pro).
+async fn reach_tell(handle: &AppHandle, ep: &Endpoint) -> anyhow::Result<()> {
+    let body = serde_json::json!({ "node": node_of(ep).await, "name": this_computer(), "os": std::env::consts::OS });
+    call(handle, reqwest::Method::POST, "/v1/coop/devices", Some(body)).await.map(|_| ())
+}
+
+/// Starts standing by, unless a ring is on. The error says whether trying again soon is worth it
+/// (the network or the server was away) or not (the server said no).
+async fn reach_stand(handle: &AppHandle) -> Result<(), (String, bool)> {
+    let _one = BUSY.lock().await;
+    if current().is_some() {
+        return Ok(());
+    }
+    reach_key().map_err(|e| (e, true))?;
+    let key = Own::key().map_err(|e| (e, true))?;
+    register(handle, &key).await.map_err(|e| (e, true))?;
+    let ep = bind(key, relay().map_err(|e| (e, false))?, Some(REACH_ALPN)).await.map_err(|e| (e, true))?;
+    if let Err(e) = reach_tell(handle, &ep).await {
+        ep.close().await;
+        return Err((said(&e), later(&e)));
+    }
+    let me = Person { id: REACH_HOST.into(), name: this_computer(), image: None };
+    let ring = Ring::new(handle.clone(), ep.id().to_string(), true, true, ep, me.clone(), me);
+    ring.keep(spawn(ring.clone().accept_loop()));
+    ring.keep(spawn(ring.clone().emitter()));
+    *CURRENT.lock().unwrap() = Some(ring.clone());
+    ring.notify();
+    Ok(())
+}
+
+/// The reached computer's end of the opening, before anything is said back: the dialer's Hello,
+/// its proof of the account's data key for this connection, then its pairing code ("" from one
+/// paired before) and system.
+async fn reach_meet(
+    conn: &Connection,
+    key: &crate::vault::Key,
+    host: &str,
+    guest: &str,
+) -> Res<(SendStream, RecvStream, Hello, String, String)> {
+    let late = || "Nobody said hello.".to_string();
+    let (send, mut recv) =
+        tokio::time::timeout(HELLO_WAIT, conn.accept_bi()).await.map_err(|_| late())?.map_err(|e| e.to_string())?;
+    let first = tokio::time::timeout(HELLO_WAIT, read_msg(&mut recv, MAX_CTL)).await.map_err(|_| late())??;
+    let Some(Msg::Hello(hello)) = first else { return Err("The first message wasn't a Hello.".into()) };
+    let second = tokio::time::timeout(HELLO_WAIT, read_msg(&mut recv, MAX_CTL)).await.map_err(|_| late())??;
+    let Some(Msg::Proof(proof)) = second else { return Err("No proof followed the Hello.".into()) };
+    if !proves(key, "guest", host, guest, &proof) {
+        return Err("That computer doesn't hold this account's data key.".into());
+    }
+    let third = tokio::time::timeout(HELLO_WAIT, read_msg(&mut recv, MAX_CTL)).await.map_err(|_| late())??;
+    let Some(Msg::Pair { code, os }) = third else { return Err("No pairing followed the proof.".into()) };
+    Ok((send, recv, hello, code.chars().take(16).collect(), line(&os).chars().take(16).collect()))
+}
+
+/// The computers the server lists as paired with computer `host` of this account
+/// (`GET /v1/coop/pairs`): what the account page left.
+async fn pairs_of(handle: &AppHandle, host: &str) -> anyhow::Result<Vec<String>> {
+    let v = call(handle, reqwest::Method::GET, &format!("/v1/coop/pairs?host={host}"), None).await?;
+    Ok(v["pairs"].as_array().into_iter().flatten().filter_map(|p| p["guest"].as_str().map(str::to_string)).collect())
+}
+
+impl Ring {
+    /// The opening between two computers of one account, at the one reached. The dialer's Hello,
+    /// its proof of the account's data key and its pairing word come first and are checked before
+    /// a word goes back: the server's word that the dialer's endpoint is this account's (a
+    /// computer signed out can't register one, and a registration lasts a day), then either that
+    /// it was paired here before and the server still lists the pairing, or that it brings the
+    /// code this computer is showing, which pairs it. None: it was just paired; it opens the tabs
+    /// with a connection of its own.
+    async fn admit_own(self: &Arc<Self>, conn: &Connection) -> Res<Option<(SendStream, RecvStream, Person, u8)>> {
+        if crate::lock::is_locked() {
+            return Err("xtermium is locked.".into());
+        }
+        let (host, guest) = (self.ep.id().to_string(), conn.remote_id().to_string());
+        let key = reach_key()?;
+        let (mut send, recv, hello, code, os) = reach_meet(conn, &key, &host, &guest).await?;
+        if !id_ok(&guest) {
+            return Err("That address isn't one the server could know.".into());
+        }
+        let known = call(&self.handle, reqwest::Method::GET, &format!("/v1/coop/node/{guest}"), None)
+            .await
+            .map_err(|e| said(&e))?;
+        if known["mine"].as_bool() != Some(true) {
+            return Err("That computer isn't signed in to this account.".into());
+        }
+        let name = Some(line(&hello.name)).filter(|n| !n.is_empty()).unwrap_or_else(|| "Another computer".into());
+        let unpaired = || {
+            conn.close(UNPAIRED.into(), b"unpaired");
+            "That computer isn't paired with this one.".to_string()
+        };
+        let paired = Own::load().guest.iter().any(|p| p.id == guest);
+        if paired {
+            // No answer from the server is a no: a pairing the account page removed must not get in.
+            let listed = pairs_of(&self.handle, &host).await.map_err(|e| said(&e))?;
+            if !listed.contains(&guest) {
+                Own::edit(|own| own.guest.retain(|p| p.id != guest))?;
+                return Err(unpaired());
+            }
+        } else {
+            let ok = {
+                let mut st = STANDING.lock().unwrap();
+                Own::load().guest.len() < MAX_PAIRED && take_code(&mut st.code, &code, std::time::Instant::now())
+            };
+            if !ok {
+                return Err(unpaired());
+            }
+            // The server's copy first (the account page shows it and removes from it): a pairing
+            // it won't keep is no pairing.
+            let body = serde_json::json!({
+                "host": host, "host_name": this_computer(), "host_os": this_os(),
+                "guest": guest, "guest_name": name, "guest_os": os,
+            });
+            call(&self.handle, reqwest::Method::POST, "/v1/coop/pairs", Some(body)).await.map_err(|e| said(&e))?;
+            Own::edit(|own| own.guest.push(Paired { id: guest.clone(), name: name.clone(), os: os.clone(), at: now_secs() }))?;
+        }
+        write_msg(&mut send, &Msg::Hello(self.hello())).await?;
+        write_msg(&mut send, &Msg::Proof(prove(&key, "host", &host, &guest))).await?;
+        if !paired {
+            // Just paired: the answer has to arrive before this end lets go.
+            let _ = tokio::time::timeout(Duration::from_secs(5), conn.closed()).await;
+            self.notify();
+            return Ok(None);
+        }
+        let seen = serde_json::json!({ "host": host, "guest": guest });
+        let handle = self.handle.clone();
+        spawn(async move {
+            let _ = call(&handle, reqwest::Method::POST, "/v1/coop/pairs/seen", Some(seen)).await;
+        });
+        Ok(Some((send, recv, Person { id: reach_id(&guest), name, image: None }, hello.wire)))
+    }
+
+    /// Keeps only the computers the server still lists as paired (`listed`, their endpoint ids):
+    /// one removed on the account page is forgotten here, and cut off if it is connected.
+    fn keep_paired(&self, listed: &[String]) {
+        let gone: Vec<String> = Own::load().guest.into_iter().map(|p| p.id).filter(|id| !listed.contains(id)).collect();
+        if gone.is_empty() {
+            return;
+        }
+        let _ = Own::edit(|own| own.guest.retain(|p| listed.contains(&p.id)));
+        self.cut(&gone);
+    }
+
+    /// Closes the connections of the computers with these endpoint ids.
+    fn cut(&self, nodes: &[String]) {
+        let out: Vec<Connection> = {
+            let st = self.st();
+            st.peers.values().filter(|p| nodes.contains(&p.conn.remote_id().to_string())).map(|p| p.conn.clone()).collect()
+        };
+        for conn in &out {
+            conn.close(UNPAIRED.into(), b"unpaired");
+        }
+        self.notify();
+    }
+
+    /// While one of your computers is connected, every tab this one runs is shared with it, the
+    /// ones opened since too, and its desktops are that computer's to drive (the first one's; a
+    /// second one's ask is a yes, `asked`). With nobody connected nothing is shared: a website's
+    /// picture is taken several times a second for as long as it is.
+    /// ponytail: every tab's frames go to whoever is connected, shown there or not; send only the
+    /// tabs their window has open if a computer with many busy tabs makes the link lag.
+    async fn open_all(self: &Arc<Self>) {
+        let first = self.st().peers.keys().next().cloned();
+        let Some(first) = first else {
+            let hosted: Vec<u32> = self.st().hosted.keys().copied().collect();
+            hosted.into_iter().for_each(|tab| self.unshare(tab));
+            return;
+        };
+        let mut ids: Vec<u32> = self.handle.state::<App>().tabs.lock().unwrap().keys().copied().collect();
+        ids.extend(web::open_ids());
+        for id in ids {
+            let shared = self.st().hosted.contains_key(&id);
+            if !shared {
+                let _ = self.share(id).await;
+            }
+        }
+        let free: Vec<u32> = {
+            let st = self.st();
+            st.hosted.iter().filter(|(_, h)| h.info.kind == Shape::Picture && h.controller.is_none()).map(|(t, _)| *t).collect()
+        };
+        for tab in free {
+            let _ = self.control(tab, &first);
+        }
+    }
+}
+
+/// A computer of yours that can be reached now, as the server lists it.
+#[derive(Deserialize)]
+struct ApiDevice {
+    id: String,
+    name: String,
+    #[serde(default)]
+    os: String,
+    node: Node,
+}
+
+/// A computer of yours that can be reached now, as the dialog lists it.
+#[derive(Serialize)]
+pub struct Computer {
+    id: String,
+    name: String,
+    os: String,
+    /// This computer was paired with it: its tabs open without a code.
+    paired: bool,
+}
+
+/// The account's computers standing by (`GET /v1/coop/devices`; needs Pro), without this one.
+async fn computers(handle: &AppHandle) -> Res<Vec<ApiDevice>> {
+    let v = call(handle, reqwest::Method::GET, "/v1/coop/devices", None).await.map_err(|e| said(&e))?;
+    let all: Vec<ApiDevice> = parse(v["devices"].clone())?;
+    let here = current().filter(|r| r.reach && r.owner).map(|r| r.id.clone());
+    Ok(all.into_iter().filter(|d| id_ok(&d.id) && Some(&d.id) != here.as_ref()).collect())
+}
+
+/// Your other computers that can be reached now.
+#[tauri::command]
+pub async fn reach_devices(handle: AppHandle) -> Res<Vec<Computer>> {
+    let list = computers(&handle).await?;
+    let paired = Own::load().host;
+    Ok(list
+        .into_iter()
+        .map(|d| Computer { paired: paired.iter().any(|p| p.id == d.id), id: d.id, name: line(&d.name), os: line(&d.os) })
+        .collect())
+}
+
+/// Dials computer `d` (three tries) and opens the connection as `admit_own` expects: our Hello,
+/// proof and pairing word (`code`: the one that computer shows, or "" when paired before), then
+/// their Hello and proof, checked before anything else is read from them.
+async fn reach_dial(
+    ep: &Endpoint,
+    d: &ApiDevice,
+    key: &crate::vault::Key,
+    code: &str,
+) -> Res<(Connection, SendStream, RecvStream, u8)> {
+    let unreachable = || format!("Couldn't reach {}. Its xtermium may be closed, locked or offline.", line(&d.name));
+    let addr = d.node.addr(&relay_url(std::env::var("XTERMIUM_COOP_RELAY").ok())?)?;
+    let mut dialed = None;
+    for _ in 0..3 {
+        if let Ok(Ok(c)) = tokio::time::timeout(Duration::from_secs(15), ep.connect(addr.clone(), REACH_ALPN)).await {
+            dialed = Some(c);
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+    let conn = dialed.ok_or_else(unreachable)?;
+    let (host, guest) = (conn.remote_id().to_string(), ep.id().to_string());
+    let (mut send, mut recv) =
+        tokio::time::timeout(HELLO_WAIT, conn.open_bi()).await.map_err(|_| unreachable())?.map_err(|e| e.to_string())?;
+    let ours = Hello { user_id: reach_id(&guest), name: this_computer(), image_url: None, wire: WIRE };
+    write_msg(&mut send, &Msg::Hello(ours)).await?;
+    write_msg(&mut send, &Msg::Proof(prove(key, "guest", &host, &guest))).await?;
+    write_msg(&mut send, &Msg::Pair { code: code.into(), os: this_os().into() }).await?;
+    // That computer asks the server on the way, so its answer may take longer than a Hello alone.
+    let wait = HELLO_WAIT * 2;
+    let first = tokio::time::timeout(wait, read_msg(&mut recv, MAX_CTL)).await.map_err(|_| unreachable())?;
+    let Ok(Some(Msg::Hello(hello))) = first else {
+        // Closed without a word: why is in the close code.
+        return Err(match close_code(&conn).await {
+            Some(UNPAIRED) if code.is_empty() => NOT_PAIRED.into(),
+            Some(UNPAIRED) => WRONG_CODE.into(),
+            _ => REACH_REFUSED.into(),
+        });
+    };
+    let second = tokio::time::timeout(wait, read_msg(&mut recv, MAX_CTL)).await.map_err(|_| unreachable())?;
+    let Ok(Some(Msg::Proof(proof))) = second else { return Err(REACH_REFUSED.into()) };
+    if !proves(key, "host", &host, &guest, &proof) {
+        conn.close(REFUSED.into(), b"not ours");
+        return Err(REACH_REFUSED.into());
+    }
+    Ok((conn, send, recv, hello.wire))
+}
+
+/// A connection to computer `id` of yours, opened with `code` ("" when paired before), with the
+/// endpoint that made it. A computer standing by itself steps aside for it.
+async fn reach_connect(
+    handle: &AppHandle,
+    id: &str,
+    code: &str,
+) -> Res<(Endpoint, ApiDevice, Connection, SendStream, RecvStream, u8)> {
+    if current().is_some_and(|r| !(r.reach && r.owner)) {
+        return Err(IN_RING.into());
+    }
+    let secret = reach_key()?;
+    let d = computers(handle)
+        .await?
+        .into_iter()
+        .find(|d| d.id == id)
+        .ok_or("That computer can't be reached right now.")?;
+    make_room()?;
+    let key = Own::key()?;
+    register(handle, &key).await?;
+    let ep = bind(key, relay()?, None).await?;
+    match reach_dial(&ep, &d, &secret, code).await {
+        Ok((conn, send, recv, wire)) => Ok((ep, d, conn, send, recv, wire)),
+        Err(e) => {
+            ep.close().await;
+            Err(e)
+        }
+    }
+}
+
+/// Pairs this computer with computer `id` of yours, once: `code` is what that computer shows in
+/// Settings › Account and sync › Your computers › Pair a computer. From then on its tabs open
+/// without one (`reach_open`).
+#[tauri::command]
+pub async fn reach_pair(handle: AppHandle, id: String, code: String) -> Res<()> {
+    let code = clean_passcode(&code)?;
+    let _one = BUSY.lock().await;
+    let (ep, d, conn, ..) = reach_connect(&handle, &id, &code).await?;
+    conn.close(LEFT.into(), b"paired");
+    ep.close().await;
+    Own::edit(|own| {
+        own.host.retain(|p| p.id != d.id);
+        own.host.push(Paired { id: d.id.clone(), name: line(&d.name), os: line(&d.os), at: now_secs() });
+    })
+}
+
+/// Opens the tabs running on computer `id` of yours, which this one was paired with
+/// (`reach_pair`): they arrive as a ring's shared tabs do, with the `coop` event, and are yours
+/// to type in and drive.
+#[tauri::command]
+pub async fn reach_open(handle: AppHandle, id: String) -> Res<Payload> {
+    let _one = BUSY.lock().await;
+    if !Own::load().host.iter().any(|p| p.id == id) {
+        return Err(NOT_PAIRED.into());
+    }
+    let (ep, d, conn, send, recv, wire) = match reach_connect(&handle, &id, "").await {
+        Ok(c) => c,
+        Err(e) => {
+            // That computer no longer knows this one (removed there, or on the account page).
+            if e == NOT_PAIRED {
+                Own::edit(|own| own.host.retain(|p| p.id != id))?;
+            }
+            return Err(e);
+        }
+    };
+    let name = Some(line(&d.name)).filter(|n| !n.is_empty()).unwrap_or_else(|| "Your computer".into());
+    let host = Person { id: REACH_HOST.into(), name, image: None };
+    let me = Person { id: reach_id(&ep.id().to_string()), name: this_computer(), image: None };
+    let ring = Ring::new(handle, d.id, false, true, ep, me.clone(), host);
+    {
+        let mut st = ring.st();
+        st.members =
+            vec![ApiMember { id: me.id, name: me.name, image: None, state: "approved".into(), node: None, view_only: false }];
+        st.link = Some(Link { conn: conn.clone(), ctl: control_writer(send), wire });
+        st.stage = "joined";
+    }
+    let to = ring.clone();
+    ring.keep(spawn(read_frames(conn.clone(), move |tab, bytes| to.deliver(tab, bytes))));
+    ring.keep(spawn(ring.clone().listen(conn, recv)));
+    ring.keep(spawn(ring.clone().emitter()));
+    *CURRENT.lock().unwrap() = Some(ring.clone());
+    ring.notify();
+    Ok(ring.payload())
+}
+
+/// A pairing code as Settings shows it: until when it works, in seconds since 1970.
+#[derive(Serialize, Clone)]
+pub struct PairCode {
+    code: String,
+    until: u64,
+}
+
+/// Shows a pairing code on this computer (it has to be standing by): eight characters, good for
+/// ten minutes and for one computer. Typed on another computer of yours, it pairs that one with
+/// this one. A new code replaces the one before.
+#[tauri::command]
+pub fn reach_pair_start() -> Res<PairCode> {
+    if !current().is_some_and(|r| r.reach && r.owner) {
+        return Err("This computer can't be reached yet. Turn that on first, and wait until it says it can.".into());
+    }
+    if Own::load().guest.len() >= MAX_PAIRED {
+        return Err("Eight computers are paired with this one already. Remove one first.".into());
+    }
+    const ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    // 32 letters: a byte's low five bits pick one evenly.
+    let code: String = crate::vault::random::<8>().iter().map(|b| ALPHABET[usize::from(b & 31)] as char).collect();
+    STANDING.lock().unwrap().code =
+        Some(Code { code: code.clone(), until: std::time::Instant::now() + CODE_FOR, tries: CODE_TRIES });
+    Ok(PairCode { code, until: now_secs() + CODE_FOR.as_secs() })
+}
+
+/// Takes the pairing code away (its panel closed).
+#[tauri::command]
+pub fn reach_pair_stop() {
+    STANDING.lock().unwrap().code = None;
+}
+
+/// Ends the pairing with computer `id`, here and on the server: it can't open this computer's
+/// tabs any more, and is cut off if it has them open. Pairing again takes a new code.
+#[tauri::command]
+pub async fn reach_unpair(handle: AppHandle, id: String) -> Res<()> {
+    if !id_ok(&id) {
+        return Err("That computer isn't paired with this one.".into());
+    }
+    Own::edit(|own| own.guest.retain(|p| p.id != id))?;
+    if let Some(ring) = current().filter(|r| r.reach && r.owner) {
+        ring.cut(std::slice::from_ref(&id));
+    }
+    // This computer's own list is what lets one in, so it is unpaired whatever the server says;
+    // the account page's copy follows when the server hears.
+    let host = Own::key()?.public().to_string();
+    let _ = call(&handle, reqwest::Method::DELETE, &format!("/v1/coop/pairs/{host}/{id}"), None).await;
+    Ok(())
+}
+
+/// Whether this computer can be reached now, for Settings › Account and sync: standing by, the
+/// computers connected, or why not; the computers paired with it, and the code it is showing.
+#[derive(Serialize)]
+pub struct ReachStatus {
+    standing: bool,
+    guests: Vec<String>,
+    error: String,
+    paired: Vec<Paired>,
+    code: Option<PairCode>,
+}
+
+#[tauri::command]
+pub fn reach_status() -> ReachStatus {
+    let ring = current().filter(|r| r.reach && r.owner);
+    let mut st = STANDING.lock().unwrap();
+    let now = std::time::Instant::now();
+    if st.code.as_ref().is_some_and(|c| now >= c.until) {
+        st.code = None;
+    }
+    let code = st.code.as_ref().map(|c| PairCode {
+        code: c.code.clone(),
+        until: now_secs() + c.until.saturating_duration_since(now).as_secs(),
+    });
+    ReachStatus {
+        standing: ring.is_some(),
+        guests: ring.map(|r| r.st().peers.values().map(|p| p.person.name.clone()).collect()).unwrap_or_default(),
+        error: st.error.clone(),
+        paired: Own::load().guest,
+        code,
+    }
 }
 
 #[cfg(test)]
@@ -2537,6 +3427,7 @@ mod tests {
             image: None,
             state: state.into(),
             node: Some(Node { id: node.into(), relay: None, addrs: vec![] }),
+            view_only: false,
         }
     }
 
@@ -2757,12 +3648,47 @@ mod tests {
     fn only_the_viewer_with_control_drives_a_desktop() {
         let click = || Hands::Desktop(serde_json::to_vec(&rdp::Input::Button { button: 0, down: true, x: 1, y: 1 }).unwrap());
         let typing = || Hands::Text("ls".into());
-        assert!(!may_drive(None, "u1", &click()));
-        assert!(may_drive(Some("u1"), "u1", &click()));
-        assert!(!may_drive(Some("u1"), "u2", &click()));
-        assert!(may_drive(None, "u1", &typing()));
-        assert!(may_drive(Some("u2"), "u1", &typing()));
-        assert!(may_drive(None, "u1", &Hands::Paste("x".into())));
+        assert!(!may_drive(None, "u1", &click(), false));
+        assert!(may_drive(Some("u1"), "u1", &click(), false));
+        assert!(!may_drive(Some("u1"), "u2", &click(), false));
+        assert!(may_drive(None, "u1", &typing(), false));
+        assert!(may_drive(Some("u2"), "u1", &typing(), false));
+        assert!(may_drive(None, "u1", &Hands::Paste("x".into()), false));
+    }
+
+    /// Someone let in to watch drives nothing: no typing, no paste, and no desktop even if control
+    /// was theirs before the owner set them to watch.
+    #[test]
+    fn someone_watching_drives_nothing() {
+        let click = Hands::Desktop(serde_json::to_vec(&rdp::Input::Button { button: 0, down: true, x: 1, y: 1 }).unwrap());
+        assert!(!may_drive(None, "u1", &Hands::Text("ls".into()), true));
+        assert!(!may_drive(None, "u1", &Hands::Paste("x".into()), true));
+        assert!(!may_drive(Some("u1"), "u1", &click, true));
+        let listed: ApiMember = serde_json::from_value(serde_json::json!({ "id": "u1", "name": "A", "state": "approved", "view_only": true })).unwrap();
+        assert!(listed.view_only);
+        let older: ApiMember = serde_json::from_value(serde_json::json!({ "id": "u1", "name": "A", "state": "approved" })).unwrap();
+        assert!(!older.view_only, "a server from before says nothing: they type");
+    }
+
+    /// Two computers of one account prove the same key to each other. A proof holds only for the
+    /// key, the side that gave it and the two ends of its connection: not sent back, not on another
+    /// connection, not from a computer with another account's data.
+    #[test]
+    fn a_proof_holds_for_one_key_one_side_and_one_connection() {
+        let (key, other) = ([7u8; 32], [8u8; 32]);
+        let proof = prove(&key, "guest", "host-id", "guest-id");
+        assert!(proves(&key, "guest", "host-id", "guest-id", &proof));
+        assert!(!proves(&other, "guest", "host-id", "guest-id", &proof), "another account's data key");
+        assert!(!proves(&key, "host", "host-id", "guest-id", &proof), "the guest's proof sent back as the host's");
+        assert!(!proves(&key, "guest", "other-host", "guest-id", &proof), "replayed to another computer");
+        assert!(!proves(&key, "guest", "host-id", "other-guest", &proof), "replayed from another endpoint");
+        assert!(!proves(&key, "guest", "host-id", "guest-id", &[]));
+        assert!(!proves(&key, "guest", "host-id", "guest-id", &vec![0; 4096]));
+        assert_ne!(proof, prove(&key, "guest", "host-id", "guest-id"), "a fresh nonce each time");
+        // It travels as the last kind of message, after everything older apps know.
+        assert!(postcard::to_allocvec(&Msg::Proof(proof)).unwrap()[0] > 14);
+        assert_eq!(reach_id("ab-CD_12"), "reach-abCD12");
+        assert!(id_ok(&reach_id(&"f".repeat(64))));
     }
 
     /// A paste has a limit that keeps it inside one control message, and says it; a copy is cut
@@ -2831,7 +3757,7 @@ mod tests {
         tauri::async_runtime::block_on(async {
             let key = SecretKey::from_bytes(&[7; 32]);
             println!("endpoint id {}", key.public());
-            let ep = bind(key, relay().unwrap(), false).await.unwrap();
+            let ep = bind(key, relay().unwrap(), None).await.unwrap();
             let online = tokio::time::timeout(Duration::from_secs(8), ep.online()).await.is_ok();
             ep.close().await;
             assert_eq!(online, std::env::var("XTERMIUM_COOP_ONLINE").as_deref() == Ok("1"));
@@ -2884,6 +3810,98 @@ mod tests {
         assert!(rx.try_recv().is_err(), "the frame past the limit was dropped");
     }
 
+    /// A pairing code pairs one computer, once, for ten minutes, and gives out after five wrong
+    /// tries; a computer that brings none (it thinks it is paired) costs no try.
+    #[test]
+    fn a_pairing_code_is_good_once_and_not_for_guessing() {
+        let now = std::time::Instant::now();
+        let fresh = || Some(Code { code: "A7K2M9QX".into(), until: now + CODE_FOR, tries: CODE_TRIES });
+        let mut open = fresh();
+        assert!(!take_code(&mut open, "", now), "no code brought");
+        assert!(open.as_ref().is_some_and(|c| c.tries == CODE_TRIES), "which costs no try");
+        assert!(take_code(&mut open, "A7K2M9QX", now));
+        assert!(open.is_none() && !take_code(&mut open, "A7K2M9QX", now), "used up by the first computer");
+
+        let mut open = fresh();
+        for _ in 0..CODE_TRIES {
+            assert!(!take_code(&mut open, "ZZZZZZZZ", now));
+        }
+        assert!(!take_code(&mut open, "A7K2M9QX", now), "five wrong tries took the code away");
+
+        let mut open = fresh();
+        assert!(!take_code(&mut open, "A7K2M9QX", now + CODE_FOR), "ten minutes on it has run out");
+        assert!(!take_code(&mut None, "A7K2M9QX", now), "no code is being shown");
+    }
+
+    /// Two endpoints on this computer (no relay) open as two computers of one account do. With the
+    /// same data key each proves itself to the other, but only a computer that is paired gets an
+    /// answer: one that brings the code being shown is paired by it, once, and from then on gets
+    /// in without. A dialer with another account's key gets nothing back whatever it brings.
+    /// Run by hand: `cargo test -- --ignored coop`.
+    #[test]
+    #[ignore = "opens sockets on this computer"]
+    fn loopback_computers_pair_once_and_prove_the_same_key() {
+        tauri::async_runtime::block_on(async {
+            let (ours, theirs) = ([7u8; 32], [8u8; 32]);
+            let reached = bind(SecretKey::generate(), RelayMode::Disabled, Some(REACH_ALPN)).await.unwrap();
+            let port = reached.bound_sockets().into_iter().find(|s| s.is_ipv4()).expect("an IPv4 socket").port();
+            let device = ApiDevice {
+                id: reached.id().to_string(),
+                name: "office".into(),
+                os: "linux".into(),
+                node: Node { id: reached.id().to_string(), relay: None, addrs: vec![format!("127.0.0.1:{port}")] },
+            };
+            // The reached computer's side, as `admit_own` decides, without the server's part.
+            let served = {
+                let reached = reached.clone();
+                spawn(async move {
+                    let mut kept = vec![];
+                    let mut paired: Vec<String> = vec![];
+                    let mut open = Some(Code {
+                        code: "A7K2M9QX".into(),
+                        until: std::time::Instant::now() + CODE_FOR,
+                        tries: CODE_TRIES,
+                    });
+                    while let Some(incoming) = reached.accept().await {
+                        let conn = incoming.await.unwrap();
+                        let (host, guest) = (reached.id().to_string(), conn.remote_id().to_string());
+                        let Ok((mut send, recv, said, code, os)) = reach_meet(&conn, &ours, &host, &guest).await else {
+                            conn.close(REFUSED.into(), b"refused");
+                            continue;
+                        };
+                        assert_eq!((said.user_id, os.as_str()), (reach_id(&guest), this_os()));
+                        if !paired.contains(&guest) {
+                            if !take_code(&mut open, &code, std::time::Instant::now()) {
+                                conn.close(UNPAIRED.into(), b"unpaired");
+                                continue;
+                            }
+                            paired.push(guest.clone());
+                        }
+                        write_msg(&mut send, &Msg::Hello(hello("office"))).await.unwrap();
+                        write_msg(&mut send, &Msg::Proof(prove(&ours, "host", &host, &guest))).await.unwrap();
+                        kept.push((conn, send, recv));
+                    }
+                })
+            };
+            let dial = async |ep: &Endpoint, key: &crate::vault::Key, code: &str| {
+                reach_dial(ep, &device, key, code).await.map(|(.., wire)| wire).map_err(|e| e.to_string())
+            };
+            let mine = bind(SecretKey::generate(), RelayMode::Disabled, None).await.unwrap();
+            assert_eq!(dial(&mine, &ours, "").await, Err(NOT_PAIRED.to_string()), "not paired, no code");
+            assert_eq!(dial(&mine, &ours, "ZZZZZZZZ").await, Err(WRONG_CODE.to_string()));
+            assert_eq!(dial(&mine, &ours, "A7K2M9QX").await, Ok(WIRE), "the code being shown pairs it");
+            assert_eq!(dial(&mine, &ours, "").await, Ok(WIRE), "paired: in without a code from now on");
+            let second = bind(SecretKey::generate(), RelayMode::Disabled, None).await.unwrap();
+            assert_eq!(dial(&second, &ours, "A7K2M9QX").await, Err(WRONG_CODE.to_string()), "a code pairs one computer");
+            let stranger = bind(SecretKey::generate(), RelayMode::Disabled, None).await.unwrap();
+            assert_eq!(dial(&stranger, &theirs, "A7K2M9QX").await, Err(REACH_REFUSED.to_string()), "another data key");
+            // A ring's viewer dialing a computer standing by speaks another protocol: no connection at all.
+            let addr = device.node.addr(&relay_url(None).unwrap()).unwrap();
+            assert!(tokio::time::timeout(Duration::from_secs(5), stranger.connect(addr, ALPN)).await.is_ok_and(|c| c.is_err()));
+            served.abort();
+        });
+    }
+
     /// Two endpoints on this computer (no relay): the owner admits the viewer from a fake approved
     /// list, a tab's frames reach the viewer on their own stream byte for byte, the viewer's input
     /// reaches the owner, and an address not on the list is closed out. Run by hand:
@@ -2892,9 +3910,9 @@ mod tests {
     #[ignore = "opens sockets on this computer"]
     fn loopback_streams_a_frame_end_to_end() {
         tauri::async_runtime::block_on(async {
-            let owner = bind(SecretKey::generate(), RelayMode::Disabled, true).await.unwrap();
-            let viewer = bind(SecretKey::generate(), RelayMode::Disabled, false).await.unwrap();
-            let stranger = bind(SecretKey::generate(), RelayMode::Disabled, false).await.unwrap();
+            let owner = bind(SecretKey::generate(), RelayMode::Disabled, Some(ALPN)).await.unwrap();
+            let viewer = bind(SecretKey::generate(), RelayMode::Disabled, None).await.unwrap();
+            let stranger = bind(SecretKey::generate(), RelayMode::Disabled, None).await.unwrap();
             let on_loopback = |ep: &Endpoint| {
                 let port = ep.bound_sockets().into_iter().find(|s| s.is_ipv4()).expect("an IPv4 socket").port();
                 EndpointAddr::new(ep.id()).with_ip_addr(SocketAddr::from(([127, 0, 0, 1], port)))
@@ -2998,7 +4016,7 @@ mod tests {
             // A development setup without our relay running (nothing answers at the address) still
             // connects over the direct addresses the server hands out.
             let dead = || relay_of(Some("http://127.0.0.1:9".into())).unwrap();
-            let (a, b) = (bind(SecretKey::generate(), dead(), true).await.unwrap(), bind(SecretKey::generate(), dead(), false).await.unwrap());
+            let (a, b) = (bind(SecretKey::generate(), dead(), Some(ALPN)).await.unwrap(), bind(SecretKey::generate(), dead(), None).await.unwrap());
             let to = on_loopback(&a);
             let accepted = {
                 let a = a.clone();

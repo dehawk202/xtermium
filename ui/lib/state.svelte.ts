@@ -91,7 +91,8 @@ function takeCoop(p: CoopEvent) {
  *  (Rdp.svelte) says the standing state. */
 function sayControl(before: CoopControl[], wanted: CoopControl[]) {
   const ring = app.coop.ring;
-  if (!ring) return;
+  // Between your own computers nobody asks or is told: the desktops are yours on both.
+  if (!ring || ring.reach) return;
   const me = ring.members.find((m) => m.you)?.id ?? "";
   const owner = ring.members.find((m) => m.owner);
   const nameOf = (id: string) => ring.members.find((m) => m.id === id)?.name ?? _("Someone");
@@ -115,12 +116,31 @@ function sayControl(before: CoopControl[], wanted: CoopControl[]) {
   }
 }
 let heard = false;
+/** This computer is standing by for your other ones (Settings › Account and sync), which is not
+ *  being in a ring: the Co-op dialog and the tabs' menus go on as if there were none. */
+export const standingBy = () => !!app.coop.ring?.reach && app.coop.ring.owner;
+
+/** What changed about the people, said once: a computer of yours opening this one's tabs or
+ *  leaving, and the owner switching you between watching and typing. */
+function sayPeople(was: CoopRing | null) {
+  const ring = app.coop.ring;
+  if (!ring || !was || was.id !== ring.id) return;
+  if (standingBy()) {
+    const guests = (r: CoopRing) => r.members.filter((m) => !m.owner);
+    for (const m of guests(ring)) if (!guests(was).some((w) => w.id === m.id)) toast(_("{name} opened this computer's tabs.", { name: m.name }));
+    for (const w of guests(was)) if (!guests(ring).some((m) => m.id === w.id)) toast(_("{name} disconnected.", { name: w.name }));
+    return;
+  }
+  const mine = (r: CoopRing) => !!r.members.find((m) => m.you)?.view_only;
+  if (mine(ring) !== mine(was)) toast(mine(ring) ? _("The owner set you to watch: what you type no longer reaches the shared tabs.") : _("The owner lets you type in the shared tabs."));
+}
 listen<CoopEvent>("coop", ({ payload: p }) => {
   heard = true;
   const was = app.coop.ring;
   const [control, wants] = [app.coop.control, app.coop.wants];
   takeCoop(p);
   sayControl(control, wants);
+  sayPeople(was);
   // Said once, as the ring goes; later events that still carry the reason don't repeat it. The backend's
   // own sentence says why best; these are for when it sent none.
   if (!p.ended || !was) return;

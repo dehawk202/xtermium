@@ -19,7 +19,7 @@
   import { onDestroy, tick } from "svelte";
   import { invoke } from "@tauri-apps/api/core";
   import { ACTIONS, chord, defaultKeys, isWheel, keysOf, OS, score, shown, TERMINAL_KEYS, wheelChord } from "./actions";
-  import { ACCENTS, COLORS, css, openUrl, OUTLINES, type CursorShape, type Login, type Scheme, type Settings } from "./api";
+  import { ACCENTS, COLORS, css, openUrl, OS_NAME, OUTLINES, type CursorShape, type Login, type ReachStatus, type Scheme, type Settings } from "./api";
   import About from "./About.svelte";
   import BackgroundPicker from "./BackgroundPicker.svelte";
   import Icon from "./Icon.svelte";
@@ -501,6 +501,39 @@
     return "";
   }
   let page = $state(last);
+
+  /** Whether your other computers can reach this one right now (src/coop.rs `reach_status`), asked
+   *  for while its setting shows and is on. */
+  let reach = $state<ReachStatus | null>(null);
+  const reachLook = () =>
+    invoke<ReachStatus>("reach_status")
+      .then((r) => (reach = r))
+      .catch(() => {});
+  /** The clock a pairing code counts down by, read with the status. */
+  let reachNow = $state(Date.now());
+  $effect(() => {
+    if (page !== "sync" || !app.settings?.reach) return void (reach = null);
+    reachLook();
+    const again = setInterval(() => ((reachNow = Date.now()), reachLook()), 1000);
+    // A code is for whoever is looking at it: leaving the page takes it away.
+    return () => (clearInterval(again), void invoke("reach_pair_stop").catch(() => {}));
+  });
+  let reachError = $state("");
+  /** Runs one of the pairing commands, then looks again; its refusal shows under the list. */
+  async function reachDo(command: string, args?: Record<string, unknown>) {
+    reachError = "";
+    try {
+      await invoke(command, args);
+    } catch (e) {
+      reachError = String(e);
+    }
+    reachLook();
+  }
+  /** Seconds as "8:05", for a code counting down. */
+  const left = (until: number) => {
+    const s = Math.max(0, Math.floor(until - reachNow / 1000));
+    return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+  };
   $effect(() => {
     last = page;
   });
@@ -1168,7 +1201,7 @@ xtermium close 3`}</pre>
     <p class="weak">{_("Sessions, folders, workspaces, shared logins, tunnels, snippets, layouts and trusted host keys always sync.")}</p>
     <h3>{_("Terminal Co-op")}</h3>
     <p>
-      {_("Share tabs with up to two more people. It needs Pro.")}
+      {_("Share tabs with up to eight more people. It needs Pro.")}
       <button class="link" onclick={() => (app.showCoop = true)}>{_("Open the Co-op dialog")}</button>
       {#if shortcut("coop")}<kbd>{shortcut("coop")}</kbd>{/if}
     </p>
@@ -1187,11 +1220,56 @@ xtermium close 3`}</pre>
         <option value={120}>{_("After {n} hours", { n: 2 })}</option>
         <option value={480}>{_("After {n} hours", { n: 8 })}</option>
         <option value={1440}>{_("After 1 day")}</option>
+        <option value={4320}>{_("After {n} days", { n: 3 })}</option>
+        <option value={10080}>{_("After 1 week")}</option>
         <option value={0}>{_("Never")}</option>
       </select>
       <span></span>
-      <p class="weak">{_("A ring you started ends by itself once you haven't moved the mouse or pressed a key for this long, so a forgotten ring doesn't stay open.")}</p>
+      <p class="weak">{_("A ring you started ends by itself once you haven't moved the mouse or pressed a key for this long, so a forgotten ring doesn't stay open.")} {_("A ring lasts a week at most.")}</p>
     </div>
+    <h3>{_("Your computers")}</h3>
+    <label class="check"><input type="checkbox" bind:checked={s.reach} disabled={!s.sync_token} />{_("Let your other computers reach this one")}</label>
+    <p class="weak">
+      {_("While this is on and xtermium runs here unlocked, the computers you paired with this one can open every tab it runs: Terminal Co-op › Your computers, on the other computer. The tabs travel straight between the two, end-to-end encrypted, and both must be signed in to this account and hold its synced data. It needs Pro, and it stays off on your other computers until you turn it on there.")}
+    </p>
+    {#if s.reach && reach}
+      {#if reach.error}
+        <p class="row error"><Icon name="x-circle" /><span class="grow">{reach.error}</span></p>
+      {:else if reach.guests.length}
+        <p class="row"><Icon name="check-circle" color="var(--ok)" /><span class="grow">{_("Open on {names} now.", { names: reach.guests.join(", ") })}</span></p>
+      {:else if reach.standing}
+        <p class="row"><Icon name="check-circle" color="var(--ok)" /><span class="grow">{_("The computers paired with this one can reach it.")}</span></p>
+      {:else}
+        <p class="row weak"><Icon name="loader-alt" spin /><span class="grow">{_("Getting ready…")}</span></p>
+      {/if}
+      <h3>{_("Paired computers")}</h3>
+      <p class="weak">{_("Only a computer you paired with this one can open its tabs. Pairing is done once: this computer shows a code, and you type it on the other one, in Terminal Co-op › Your computers.")}</p>
+      {#each reach.paired as p (p.id)}
+        <div class="row">
+          <Icon name="desktop" />
+          <span class="grow">{p.name} <span class="weak">{OS_NAME[p.os] ?? p.os} · {_("paired {date}", { date: new Date(p.at * 1000).toLocaleDateString() })}</span></span>
+          <button onclick={() => reachDo("reach_unpair", { id: p.id })}>{_("Remove")}</button>
+        </div>
+      {:else}
+        <p class="weak">{_("No computer is paired with this one yet.")}</p>
+      {/each}
+      {#if reach.code}
+        <div class="row">
+          <kbd class="pair-code">{reach.code.code}</kbd>
+          <span class="grow weak">{_("Type this on the other computer. It works once, for {time} more.", { time: left(reach.code.until) })}</span>
+          <button onclick={() => reachDo("reach_pair_stop")}>{_("Done")}</button>
+        </div>
+      {:else}
+        <div class="row">
+          <button disabled={!reach.standing} onclick={() => reachDo("reach_pair_start")}><Icon name="plus" />{_("Pair a computer")}</button>
+        </div>
+      {/if}
+      {#if reachError}<p class="error">{reachError}</p>{/if}
+      <p class="weak">
+        {_("Removing a pairing stops that computer opening this one's tabs at once. You can remove one from anywhere on your account page too.")}
+        <button class="link" onclick={() => openUrl(ACCOUNT).catch((e) => (app.status = String(e)))}>{_("Manage account")}</button>
+      </p>
+    {/if}
   {:else if page === "appearance"}
     <div class="form">
       <span>{_("Theme")}</span>
@@ -1905,6 +1983,15 @@ xtermium close 3`}</pre>
 {#if showExport}<Export folder="" onclose={() => (showExport = false)} />{/if}
 
 <style>
+  /* a pairing code, big enough to read across to the other computer, as a ring's passcode is */
+  .pair-code {
+    font-size: var(--t-xl);
+    font-weight: 600;
+    letter-spacing: 0.2em;
+    padding: 3px 8px;
+    user-select: text;
+    -webkit-user-select: text;
+  }
   /* page list down the left: room for any number of pages at any interface scale */
   .pages {
     flex: none;

@@ -32,8 +32,9 @@ right way, in seconds, and trusts what they type to land where they meant.
   keychain (a recovery passphrase can restore it); workspaces sync end-to-end encrypted.
   Syncing needs Pro, and the cloud copy is kept only while Pro is on: when it ends, the server
   deletes it and every computer keeps its own data.
-- **Terminal Co-op (Pro):** share tabs with up to two more people, peer to peer; the sync server
-  only introduces them.
+- **Terminal Co-op (Pro):** share tabs with up to eight more people, to type with you or only to
+  watch, peer to peer; the sync server only introduces them. The same way, open the tabs running
+  on another computer of yours.
 - **Automatable:** an MCP server and the `xtermium` command line drive the same tools, so AI
   agents and scripts can open sessions, type commands and read output.
 - **Fast and native-feeling:** a Rust backend and a GPU-drawn terminal; the terminal's speed and

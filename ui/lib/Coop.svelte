@@ -1,22 +1,26 @@
 <script lang="ts">
-  // The Terminal Co-op dialog (Ctrl+Shift+G): join a ring or start one, then who is in it, drawn as
-  // a ring (CoopRing.svelte) with each person's traffic. It polls nothing itself: while it is open it
+  // The Terminal Co-op dialog (Ctrl+Shift+G): join a ring or start one, or open the tabs of another
+  // computer of yours, then who is in the ring, drawn as a ring (CoopRing.svelte) with each
+  // person's traffic. It polls nothing itself: while it is open it
   // asks the backend for a fresh look every 2 seconds and for the traffic every second, and what it
   // draws is the `coop` event's picture, kept in `app.coop` (state.svelte.ts).
   import { invoke } from "@tauri-apps/api/core";
   import { _ } from "./i18n.svelte";
-  import { openUrl, type CoopMember, type CoopTraffic } from "./api";
+  import { openUrl, OS_NAME, type CoopComputer, type CoopMember, type CoopTraffic } from "./api";
   import { clock, passcode, PASSCODE_LENGTH, rate, RING_SEATS, type RingFlow } from "./coop";
   import CoopPic from "./CoopPic.svelte";
   import CoopRing from "./CoopRing.svelte";
   import Icon from "./Icon.svelte";
   import { menu } from "./menu";
   import Modal from "./Modal.svelte";
-  import { app, CHECKOUT, coopColor, copyText, loadAccount } from "./state.svelte";
+  import { openSettings } from "./Settings.svelte";
+  import { app, CHECKOUT, coopColor, copyText, loadAccount, standingBy, toast } from "./state.svelte";
 
   let { onclose }: { onclose: () => void } = $props();
 
-  const ring = $derived(app.coop.ring);
+  /** The ring you are in. This computer standing by for your other ones is not one: a ring can
+   *  still be started or joined, and it steps aside. */
+  const ring = $derived(standingBy() ? null : app.coop.ring);
   const signedIn = $derived(!!app.settings?.sync_token);
   /** The server said so, the account says it has no Pro, or starting a ring was refused for want of it. */
   let refused = $state(false);
@@ -93,6 +97,34 @@
 
   /** Whose ring it is, for someone who joined it. */
   const owner = $derived(ring?.members.find((m) => m.owner)?.name);
+  /** The owner let you in to watch only. */
+  const watching = $derived(!!ring?.members.find((m) => m.you)?.view_only);
+  /** The ring's people as it is drawn: someone watching says so after their name. */
+  const drawn = $derived(inside.map((m) => (m.view_only ? { ...m, name: _("{name} (watching)", { name: m.name }) } : m)));
+
+  /** Your other computers that can be reached now (Settings › Account and sync turns it on there),
+   *  asked for while the dialog shows no ring. */
+  let computers = $state<CoopComputer[]>([]);
+  const look = () =>
+    invoke<CoopComputer[]>("reach_devices")
+      .then((list) => (computers = list))
+      .catch(() => {});
+  $effect(() => {
+    if (ring || !signedIn || needsPro) return void (computers = []);
+    look();
+    const again = setInterval(look, 5000);
+    return () => clearInterval(again);
+  });
+  /** The computer being paired with, and the code typed so far (the one it shows in its Settings). */
+  let pairing = $state<{ id: string; name: string; code: string } | null>(null);
+  async function pair() {
+    const p = pairing;
+    if (!p || busy || passcode(p.code).length !== PASSCODE_LENGTH) return;
+    if (!(await act("reach_pair", { id: p.id, code: passcode(p.code) }))) return;
+    pairing = null;
+    toast(_("Paired with {name}.", { name: p.name }));
+    look();
+  }
   /** Before there is a ring it is drawn with you alone on it. */
   const alone = $derived.by((): CoopMember[] => {
     const a = app.sync.account;
@@ -128,6 +160,8 @@
 {#snippet foot()}
   {#if ring?.owner}
     <button class="danger" disabled={busy} onclick={() => act("coop_end")}><Icon name="x-circle" />{_("End the ring")}</button>
+  {:else if ring?.reach}
+    <button disabled={busy} onclick={() => act("coop_leave")}><Icon name="log-out" />{_("Disconnect")}</button>
   {:else if ring?.state === "joined"}
     <button disabled={busy} onclick={() => act("coop_leave")}><Icon name="log-out" />{_("Leave the ring")}</button>
   {:else}
@@ -137,7 +171,7 @@
 
 <Modal title={_("Terminal Co-op")} width={377} {onclose} foot={ring ? foot : undefined}>
   {#if !ring}
-    <p class="weak">{_("Share tabs with up to two more people. What you share goes straight between your computers, end-to-end encrypted.")}</p>
+    <p class="weak">{_("Share tabs with up to eight more people. What you share goes straight between your computers, end-to-end encrypted.")}</p>
     {#if !signedIn}
       <p>
         {_("Terminal Co-op needs an account.")}
@@ -173,6 +207,49 @@
       </button>
     </div>
     {#if alone.length}<CoopRing people={alone} />{/if}
+    <h3>{_("Your computers")}</h3>
+    {#each computers as c (c.id)}
+      <div class="row person">
+        <Icon name="desktop" />
+        <span class="grow name" title={c.name}>{c.name}</span>
+        <span class="weak">{OS_NAME[c.os] ?? c.os}</span>
+        {#if c.paired}
+          <button disabled={busy} onclick={() => act("reach_open", { id: c.id })}>{_("Open its tabs")}</button>
+        {:else}
+          <button disabled={busy} onclick={() => ((error = ""), (pairing = { id: c.id, name: c.name, code: "" }))}>{_("Pair…")}</button>
+        {/if}
+      </div>
+      {#if pairing?.id === c.id}
+        <!-- Once per computer: the code shows there, in its Settings, to whoever sits at it. -->
+        <p class="weak">{_("On {name}, open Settings › Account and sync › Your computers › Pair a computer, and type the code it shows.", { name: c.name })}</p>
+        <div class="row">
+          <input
+            class="grow code"
+            value={pairing.code}
+            placeholder="A7K2M9QX"
+            autocomplete="off"
+            autocapitalize="characters"
+            spellcheck="false"
+            aria-label={_("Pairing code")}
+            {@attach (el) => el.focus()}
+            oninput={(e) => pairing && (pairing.code = e.currentTarget.value = passcode(e.currentTarget.value))}
+            onkeydown={(e) => e.key === "Enter" && pair()}
+          />
+          <button class="flat" onclick={() => (pairing = null)}>{_("Cancel")}</button>
+          <button class="primary" disabled={busy || passcode(pairing.code).length !== PASSCODE_LENGTH} onclick={pair}>
+            {#if busy}<Icon name="loader-alt" spin />{/if}{_("Pair")}
+          </button>
+        </div>
+      {/if}
+    {:else}
+      <p class="weak">
+        {_("None of your other computers can be reached right now. On the computer you want to reach, turn it on in")}
+        <button class="link" onclick={() => (onclose(), openSettings("sync"))}>{_("Settings › Account and sync")}</button>
+      </p>
+    {/each}
+  {:else if ring.reach}
+    <p>{_("You're on {name}. The tabs it runs are open here as tabs: type and click in them as if you sat there.", { name: owner ?? _("your computer") })}</p>
+    <p class="weak">{_("They travel straight between your two computers, end-to-end encrypted. Closing one here leaves it running there.")}</p>
   {:else if ring.owner}
     <p class="weak">{_("Give people this passcode. They ask to join, and you say yes.")}</p>
     <div class="passcode row">
@@ -190,6 +267,7 @@
           {@render person(m)}
           <!-- Quiet, and Approve the one gold button: Enter never lets anyone in by itself (the keyboard starts on the dialog). -->
           <button class="flat" disabled={busy} onclick={() => act("coop_decline", { user: m.id })}>{_("Decline")}</button>
+          <button disabled={busy} title={_("They see what you share, and nothing they type or click reaches your tabs")} onclick={() => act("coop_approve", { user: m.id, viewOnly: true })}>{_("Watch only")}</button>
           <button class="primary" disabled={busy} onclick={() => act("coop_approve", { user: m.id })}>{_("Approve")}</button>
         </div>
       {/each}
@@ -200,14 +278,15 @@
         <div class="row person">
           {@render person(m)}
           {#if !m.owner}
+            <button class="flat" disabled={busy} onclick={() => act("coop_view_only", { user: m.id, on: !m.view_only })}>{m.view_only ? _("Let them type") : _("Watch only")}</button>
             <button class="flat" disabled={busy} onclick={() => (renaming = { id: m.id, was: m.name, name: m.name })}>{_("Rename…")}</button>
             <button class="flat" disabled={busy} onclick={() => act("coop_kick", { user: m.id })}>{_("Kick")}</button>
           {/if}
         </div>
       {/each}
     {:else}
-      <CoopRing people={inside} {flows} picked={picked?.m.id} onpick={(m, x, y) => (picked = { m, x, y })} />
-      <p class="weak">{inside.length < 2 ? _("Nobody else is in yet.") : _("Click a person on the ring to rename or kick them.")}</p>
+      <CoopRing people={drawn} {flows} picked={picked?.m.id} onpick={(m, x, y) => (picked = { m, x, y })} />
+      <p class="weak">{inside.length < 2 ? _("Nobody else is in yet.") : _("Click a person on the ring to rename them, let them only watch, or kick them.")}</p>
     {/if}
     <p class="weak">{_("Right-click a tab › Share with the ring puts it in front of everyone here.")}</p>
   {:else if ring.state !== "joined"}
@@ -218,20 +297,25 @@
     <p>{owner ? _("You're in {name}'s ring.", { name: owner }) : _("You're in a ring.")}</p>
     {#if crowded}
       {#each inside as m (m.id)}
-        <div class="row person">{@render person(m)}</div>
+        <div class="row person">{@render person(m)}{#if m.view_only}<span class="tag">{_("watching")}</span>{/if}</div>
       {/each}
     {:else}
-      <CoopRing people={inside} {flows} />
+      <CoopRing people={drawn} {flows} />
     {/if}
-    <p class="weak">{_("The tabs the owner shares open as tabs here. Type and click in them as if they were yours.")}</p>
+    <p class="weak">
+      {watching
+        ? _("The tabs the owner shares open as tabs here. The owner let you in to watch: nothing you type or click reaches them.")
+        : _("The tabs the owner shares open as tabs here. Type and click in them as if they were yours.")}
+    </p>
   {/if}
   {#if error && !refused && !renaming}<p class="error">{error}</p>{/if}
 </Modal>
 
 {#if picked}
-  {@const m = picked.m}
+  {@const m = inside.find((i) => i.id === picked?.m.id) ?? picked.m}
   <div class="menu" {@attach menu(() => (picked = null), picked.x, picked.y)}>
     <button onclick={() => (renaming = { id: m.id, was: m.name, name: m.name })}><Icon name="edit" />{_("Rename…")}</button>
+    <button disabled={busy} onclick={() => act("coop_view_only", { user: m.id, on: !m.view_only })}><Icon name={m.view_only ? "terminal" : "show"} />{m.view_only ? _("Let them type") : _("Watch only")}</button>
     <button class="danger" disabled={busy} onclick={() => act("coop_kick", { user: m.id })}><Icon name="x" />{_("Kick")}</button>
   </div>
 {/if}
