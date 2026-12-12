@@ -373,7 +373,7 @@ From the back of the window to the hand, the website's near-black, with no blue 
 - **Ground** (`window`): the window itself, showing in the gaps between panels and split panes.
 - **Inset Well** (`deep`): wells set into a panel: text fields, `kbd`, segmented controls, the
   sidebar's status pill, code snippets. In the light theme it is white, the lightest step.
-- **Base** (`bg`): the content area under the tabs, the active tab that joins it, and the
+- **Base** (`bg`): the content area under the tabs and the
   sidebar's panel, so the sessions and the work read as one.
 - **Surface** (`panel`): the tab strip, the file panel, the status bar, and every
   floating layer (menus, dialogs, palette, toasts at 98% opacity, solid with the Transparent effect
@@ -463,8 +463,8 @@ light one on dark) is painted at 0.9 or more (`--term-alpha`), since the ground 
 theme's colour and its text would stand on the wrong ground, so a picture hardly shows there. A floating layer is one layer at `--float-alpha`, over what's already there, as a window
 is over another: 0.98, and solid while the window is see-through, since on the glass even 2% lets
 the screen behind a dialog show through its text. The lock screen stays solid: it hides what's behind it. `--solid` (1, or 0 with
-the Transparent effect) switches off the active tab's and a detached window's own fill so the pane
-shows through. The title bar and the activity bar have only the ground under them, so a dark desktop
+the Transparent effect) switches off a detached window's own fill so the pane
+shows through; the active tab's tile is `raised`, a wash there. The title bar and the activity bar have only the ground under them, so a dark desktop
 turns them grey on light: there the title bar's icons (`--bar-ink`) go from `weak` to ink while
 `--solid` is 0, and the palette field is a second layer at `--chrome-alpha`, as a panel is,
 instead of a solid slab on it. While the window is see-through (`data-see-through` on
@@ -584,7 +584,7 @@ finds sessions from anywhere (names, addresses, folders and folder tags).
 Under the bar the window is padded by the panels' gap (`--panel-gap`, 8px) and holds, in a row, the activity bar
 (26px, as wide as its buttons and the mark above them, then the panels' gap), and the floating panels: the session
 rack (resizable; the activity bar's Sessions shows and hides it), the tab strip (34px inside its
-1px edge), every pane under it, and the file panel (340px). Nothing boxes the strip and its panes
+1px edge) across the whole width, and under it every pane with the file panel (340px) beside them. Nothing boxes the strip and its panes
 in: the strip is a panel, and each pane is a panel of its own (`--r-window` corners, 1px
 hairline), one or many, the panels' gap between them and under the strip, with the window's dark
 showing through. The start screen is such a panel too. The splitter between the rack and the
@@ -791,11 +791,12 @@ Quiet and exact: small, flat faces that brighten a step under the pointer.
 
 ### Navigation
 - **Tab strip:** a 34px panel bar. Tabs are flat, split by hairlines, `weak` when idle. The
-  active tab takes the content's `bg` and drops its bottom line so it joins its pane. A 2px
+  active tab is the one lit tile: a `raised` ground and a 2px amber line under it, the accent the
+  focused pane's ring wears, so one look finds where the keyboard is. A 2px
   connector sits on top of each tab, in its mark (the tab's own, else its session's or folder's)
   or else its kind hue: drawn dim (30%) on every tab, whether it is connected or idle, at 50% when
   the tab is visible in a split, and full on the active one. A tab whose connection is gone draws
-  it in `warn`. The tab's icon is always in its kind hue, and the active tab's name is in
+  it in `warn`. The tab's icon is in its kind hue, at half strength on a tab no pane shows, and the active tab's name is in
   `fg`, not heavier (the strip's widths don't change, so it doesn't shift); the title bar's field
   names the focused tab at 500. A drag shows a 2px amber insertion bar. Tabs keep their width;
   more than fit scroll sideways (the wheel scrolls it), with no scrollbar. At an end with tabs past
@@ -929,11 +930,13 @@ Quiet and exact: small, flat faces that brighten a step under the pointer.
 - **Toast:** panel, hairline, 5px corners, `5px 13px`, Menu shadow, 34px above the bottom edge.
   It arrives with `float-in` and leaves faster than it came, fading out in 0.1s. One with an
   action (Undo after a delete, Reopen after Close other tabs) carries an amber link button,
-  takes the pointer, and stays 8s instead of 2.4s.
+  takes the pointer, and stays 8s instead of 2.4s. A sentence said again while it shows stays
+  the one toast and starts its time over, and three show at most (the oldest leaves).
 - **Tooltip (`.tooltip`, `ui/lib/tooltip.ts`):** a tool button's title in the app's own panel at
   `--float-alpha`, hairline, 5px corners, `3px 8px`, label size on golden lines, Menu shadow, at most 377px
   wide; its shortcut follows in a `kbd` in `weak`. It hangs under what it explains (above when
-  there is no room) and takes no pointer.
+  there is no room) and takes no pointer. It shows once the pointer has rested there for 2.5s,
+  each one anew.
 - **Quota bar (`Quota.svelte`):** sync storage used, in the account menu and Settings › Account and sync. A
   3px track in `line` with 2px corners, filled in amber; the fill turns `warn` when nearly full
   and `error` when full, and a label-size line under it says how much. Not a native `progress`,

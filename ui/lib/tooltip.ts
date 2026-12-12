@@ -1,13 +1,13 @@
-// Tooltips: every element's `title`, drawn in the app's own panel (app.css `.tooltip`) a moment
-// after the pointer rests on it, and at once while moving along a row of tool buttons. A title
+// Tooltips: every element's `title`, drawn in the app's own panel (app.css `.tooltip`) once the
+// pointer has rested on it for two and a half seconds, each one anew: they are for someone who
+// stops to wonder, and stay out of the way of someone who knows where they are going. A title
 // ending in a shortcut, as `tip()` writes them ("Snippets (Ctrl+Shift+S)"), shows it in key caps.
 // The title is taken off the element while the pointer is on it, so the system's own tooltip
 // doesn't show as well. Over a website or BMC console the system's shows instead: those pages are
 // native views laid over the window, and would cover ours.
 
-/** A pause before the first tooltip; after one, the next comes at once for a while. */
-const DELAY = 500;
-const WARM = 300;
+/** How long the pointer rests on an element before its tooltip shows. */
+const DELAY = 2500;
 /** The shortcut at the end of a title: "(Ctrl+Shift+S)", "(⇧⌘S)" (macOS), "(F6)", "(Esc)". */
 const KEYS = / \(((?:(?:Ctrl|Alt|Shift|Meta)\+)+\S+|[⌃⌥⇧⌘]+\S+|F\d{1,2}|Esc)\)$/;
 
@@ -15,7 +15,6 @@ let on: HTMLElement | null = null;
 let text = "";
 let box: HTMLDivElement | null = null;
 let timer = 0;
-let warmUntil = 0;
 let pointer = { x: 0, y: 0 };
 
 /** Puts the title back and takes the tooltip away. */
@@ -26,7 +25,6 @@ function leave() {
   if (box) {
     box.remove();
     box = null;
-    warmUntil = Date.now() + WARM;
   }
   on = null;
 }
@@ -75,7 +73,7 @@ export function tooltips() {
       if (!el || !title || e.buttons) return;
       [on, text] = [el, title];
       el.removeAttribute("title");
-      timer = setTimeout(show, Date.now() < warmUntil ? 0 : DELAY);
+      timer = setTimeout(show, DELAY);
     },
     true,
   );

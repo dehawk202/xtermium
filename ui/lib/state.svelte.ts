@@ -192,9 +192,17 @@ export async function stepWorkspace(by: number) {
 
 /** Takes a workspace switch's (or sync's) answer: the workspaces and the data of the one in use. */
 export function useWorkspaces(w: Workspaces) {
-  if (app.store.id && w.store.id !== app.store.id) before = app.store.id;
+  const switched = !!app.store.id && w.store.id !== app.store.id;
+  if (switched) before = app.store.id;
   Object.assign(app, { workspaces: w.workspaces, workspaceList: w.workspace_list, workspace: w.workspace, store: filled(w.store) });
+  // Every way of switching ends here (the keys, the title bar's picker, the palette, automation),
+  // so this is where it is said. One note at a time: stepping through workspaces shows the last.
+  if (!switched) return;
+  dismiss(switchNote);
+  switchNote = toast(_("Workspace: {name}", { name: w.workspace || _("Default") }));
 }
+/** The note of the last workspace switch (`useWorkspaces`). */
+let switchNote = 0;
 // Automation switched workspaces.
 listen<Workspaces>("workspaces", ({ payload }) => useWorkspaces(payload));
 
@@ -479,14 +487,29 @@ export function guideDone(id: string) {
   const s = app.settings;
   if (s?.guide && !s.guide_done.includes(id)) s.guide_done.push(id);
 }
-/** Returns the note's id, for `dismiss` to take it away early. */
+/** When each note showing goes away by itself, by its id. */
+const toastTimers = new Map<number, ReturnType<typeof setTimeout>>();
+/** The most notes shown at once: the oldest leaves for a newer one. */
+const TOASTS = 3;
+/** Returns the note's id, for `dismiss` to take it away early. A note said again while it still
+ *  shows (a key held down, a shortcut pressed over and over) stays the one note and starts its
+ *  time over, so the same sentence never piles up. */
 export function toast(text: string, action?: ToastAction) {
-  const id = ++toastId;
-  toasts.push({ id, text, action });
-  setTimeout(() => dismiss(id), action ? 8000 : 2400);
+  const same = toasts.find((t) => t.text === text);
+  const id = same?.id ?? ++toastId;
+  if (same) same.action = action;
+  else toasts.push({ id, text, action });
+  while (toasts.length > TOASTS) dismiss(toasts[0].id);
+  clearTimeout(toastTimers.get(id));
+  toastTimers.set(
+    id,
+    setTimeout(() => dismiss(id), action ? 8000 : 2400),
+  );
   return id;
 }
 export function dismiss(id: number) {
+  clearTimeout(toastTimers.get(id));
+  toastTimers.delete(id);
   const at = toasts.findIndex((t) => t.id === id);
   if (at >= 0) toasts.splice(at, 1);
 }

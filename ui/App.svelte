@@ -1903,6 +1903,8 @@
         </div>
       </header>
 
+      <!-- Under the tab bar: the panes, and beside them the file browsers and an agent's past sessions. -->
+      <div class="work">
       <div class="panes" class:broadcasting class:sizing class:steady={app.settings?.focus_animated === false}>
         {#if !strip.length}
           {@const link = /^https?:\/\//.test(app.settings?.logo_link ?? "") ? app.settings!.logo_link : ""}
@@ -2103,7 +2105,6 @@
           </div>
         {/if}
       </div>
-    </main>
 
     {#if showFiles && (fileTabs.length || historyTab)}
       <aside class="files">
@@ -2132,6 +2133,8 @@
         {/if}
       </aside>
     {/if}
+      </div>
+    </main>
   </div>
 
   {#if tabMenu}
@@ -2482,7 +2485,7 @@
 
 <style>
   /* Rounded panels floating on the window, like a modern code editor: the sidebar, the tab bar,
-     each pane under it, and the file panel, the window's dark showing between them. Nothing boxes
+     each pane under it, and the file panel beside the panes, the window's dark showing between them. Nothing boxes
      the tab bar and its panes in. The activity bar sits on the window itself, beside them, as the
      title bar does above. The splitter is the gap between the sidebar and the tabs. */
   .app {
@@ -2914,10 +2917,16 @@
   .tab.visible {
     color: var(--fg);
   }
-  /* over the strip, so only while the window is solid: see-through, it would be a third layer */
+  /* The focused tab is the one lit tile of the strip: a raised ground, its name in `fg`, and the
+     accent's line under it, the colour the focused pane's ring wears. The others step back, their
+     icons dimmed too, so one look finds where the keyboard is. */
   .tab.active {
-    background: rgba(var(--bg-rgb), var(--solid));
+    background: var(--raised);
     color: var(--fg);
+    box-shadow: inset 0 -2px var(--gold-fill);
+  }
+  .tab:not(.visible) .label :global(.icon) {
+    opacity: var(--dim);
   }
   .tab.visible::before {
     opacity: var(--dim);
@@ -3000,10 +3009,16 @@
      between them. A pane keeps half the gap clear on every side (`place`), so two panes stand a
      whole gap apart; the area reaches half a gap out past the tab bar's sides and the window's
      foot, and starts half a gap under the bar, so the outer panes line up with it. */
+  .work {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+  }
   .panes {
     --half: calc(var(--panel-gap) / 2);
     position: relative;
     flex: 1;
+    min-width: 0;
     min-height: 0;
     margin: var(--half) calc(-1 * var(--half)) calc(-1 * var(--half));
   }
@@ -3071,6 +3086,8 @@
     display: flex;
     flex-direction: column;
     min-height: 0;
+    /* under the tab bar, a gap from it and from the panes, as the panes are from each other */
+    margin-block-start: var(--panel-gap);
     margin-inline-start: var(--panel-gap);
     background: rgba(var(--panel-rgb), var(--chrome-alpha));
   }
