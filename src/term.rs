@@ -2135,9 +2135,15 @@ fn run_argv(
     // A file of the program's exact name with no `.exe` or `.cmd` beside it (a script for sh, as
     // npm installs next to its `.cmd`): Windows can't start it (os error 193).
     let script = |e: &anyhow::Error| cfg!(windows) && e.to_string().contains("(os error 193)");
-    // Windows says "CreateProcessW … failed: The system cannot find the file specified. (os error 2)".
+    // Windows says "CreateProcessW … failed: The system cannot find the file specified. (os error 2)";
+    // on Linux and macOS the pty library looks on the PATH itself, and lists there any file of the
+    // name it found but couldn't run ("exists but is not executable"): that one stays as it says.
     let missing = |e: &anyhow::Error| {
-        e.to_string().contains("(os error 2)")
+        let said = e.to_string();
+        said.contains("(os error 2)")
+            || (said.contains("No viable candidates found in PATH") && !said.contains(" exists but "))
+            || said.contains(" because it does not exist")
+            || said.contains(" because it doesn't exist")
             || e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
     };
     run_cmd(cmd, rx, feed).map_err(|e| match name {
