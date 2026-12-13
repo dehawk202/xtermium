@@ -2,7 +2,7 @@
 name = "xtermium-rdp"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.89"
+rust-version = "1.94"
 authors = ["Sotirios Roussis"]
 license = "Apache-2.0"
 homepage = "https://xtermium.com"
