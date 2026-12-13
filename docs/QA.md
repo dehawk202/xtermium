@@ -109,6 +109,12 @@ The macOS build is signed and notarized (since v0.10.0), but nobody has run thes
   and files from the desktop pasted in Explorer on Windows with the current helper.
 - The Windows shortcuts on the desktop (Win+E, Alt+Tab, Alt+F4) with a key remapper running,
   and in a tab moved to a window of its own.
+- The system's shortcuts on the desktop from Linux and macOS (rdp.rs `grab`). Seen on Linux on
+  2026-12-13 with Super, Super+E, Alt+Tab and Alt+F4, in Xfwm (X11) and sway (Wayland) against the
+  xrdp container: they reached the desktop, and typing went to the other window after leaving.
+  Still to see: GNOME (its question, Super+Esc) and KDE, a tab in a window of its own, and
+  anything on a Mac, where it is only compiled (⌘Tab, ⌘Space and Mission Control's keys while
+  the desktop has the keyboard, and back on this Mac after).
 - A shared RDP desktop in a Terminal Co-op ring: the guest's picture and pointer, and what a
   guest with control can paste (the owner's clipboard once it was offered to the desktop).
 - The RDP helper's macOS and Linux builds (compiled first by the nightly).

@@ -131,7 +131,7 @@ pub struct Settings {
     /// (`ToHelper::Connect`'s `sound`; taken at each connection).
     pub rdp_sound: u8,
     /// A remote desktop with the keyboard takes the Windows keys and the system's shortcuts
-    /// (Alt+Tab, Win+E…) from this computer (Windows).
+    /// (Alt+Tab, Win+E…) from this computer (rdp.rs `grab`).
     pub rdp_keyboard: bool,
     /// An RDP tab's file panel logs in to the host's shares as the desktop's login (sessions
     /// can say otherwise).

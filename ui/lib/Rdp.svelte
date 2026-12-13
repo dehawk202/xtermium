@@ -294,8 +294,15 @@
     send({ t: "sync", caps, num, scroll });
   }
 
+  /** The Windows keys held, by code. WebKitGTK says neither of the two things other webviews do: it names
+   *  these keys OSLeft and OSRight, and leaves `metaKey` off for the keys pressed with them. */
+  const win = new Set<string>();
+
   function key(e: KeyboardEvent, down: boolean) {
     e.preventDefault();
+    const code = e.code.replace(/^OS(?=Left|Right)/, "Meta");
+    const isWin = code === "MetaLeft" || code === "MetaRight";
+    if (isWin) down ? win.add(code) : win.delete(code);
     // A dialog is open over the window: the key is its (a release still goes, nothing stays held).
     if (down && dialogTakesKeys()) return;
     // Gone (or it couldn't connect): R tries again; Return, Escape, Backspace or Ctrl+C close the tab.
@@ -314,24 +321,25 @@
     // Ctrl+V pastes on the desktop: it gets what the clipboard here holds first, if that changed.
     if (down && !e.repeat && e.ctrlKey && e.code === "KeyV") clip();
     // The Windows keys stay this computer's unless the desktop may take them (Settings › Defaults › Remote desktop).
-    if (!grabs && (e.code === "MetaLeft" || e.code === "MetaRight")) return;
+    if (!grabs && isWin) return;
     // The lock keys go over as their states here, not as presses that would toggle whatever the
     // desktop had (Num Lock on there would turn the arrows of a numpad here into digits).
     sync(e);
     if (LOCKS.includes(e.code)) return;
     // A held modifier repeats here; the desktop already has it down.
-    if (down && e.repeat && MODIFIERS.has(e.code)) return;
+    if (down && e.repeat && MODIFIERS.has(code)) return;
     // An accent waiting for its letter: the next key's character comes with it (as "é").
     if (e.key === "Dead") return;
     // Plain characters go as Unicode (any layout); everything else as scancodes.
-    const chord = (e.ctrlKey || e.altKey || e.metaKey) && !e.getModifierState("AltGraph");
+    const chord = (e.ctrlKey || e.altKey || e.metaKey || win.size) && !e.getModifierState("AltGraph");
     if (down && [...e.key].length === 1 && !chord) send({ t: "text", text: e.key });
-    else send({ t: "key", code: e.code, down });
+    else send({ t: "key", code, down });
   }
 
   // The Windows keys and the system's shortcuts (Win+E, Alt+Tab, Ctrl+Esc…) reach the desktop,
   // not this computer, while this view has the keyboard, if Settings › Defaults › Remote desktop says so:
-  // the backend takes them from the system and sends them to the tab itself (src/rdp.rs `grab`).
+  // the backend takes them from the system (src/rdp.rs `grab`); on Windows it sends them to the tab itself,
+  // on Linux and macOS they come here as any other key.
   // Anywhere else in xtermium (settings, the sidebar, another pane) they're this computer's.
   // Not for a viewer's: its keys go to the owner (as they come here).
   /** The desktop may take them (on until the settings say otherwise). */
@@ -414,7 +422,7 @@
   onkeydown={(e) => key(e, true)}
   onkeyup={(e) => key(e, false)}
   onfocus={() => !dialogTakesKeys() && ((focused = true), keys(), clip(), onfocus())}
-  onblur={() => (send({ t: "release" }), (focused = false), keys())}
+  onblur={() => (send({ t: "release" }), win.clear(), (focused = false), keys())}
 >
   <canvas
     bind:this={canvas}

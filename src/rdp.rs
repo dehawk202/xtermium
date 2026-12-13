@@ -591,23 +591,160 @@ impl Drop for RdpTab {
 
 /// The UI says which remote desktop has the keyboard (`on`), and Settings › Defaults › Remote desktop lets it
 /// take the keyboard from the system: the Windows keys and the system's shortcuts then go to
-/// that desktop instead of acting here (Windows).
+/// that desktop instead of acting here. Each system has its own way (`grab`).
 #[tauri::command]
-pub fn desktop_keys(app: tauri::AppHandle, id: u32, on: bool) {
-    #[cfg(windows)]
-    grab::grab(&app, id, on);
-    #[cfg(not(windows))]
-    let _ = (app, id, on);
+pub fn desktop_keys(window: tauri::Window, id: u32, on: bool) {
+    grab::grab(&window, id, on);
 }
 
 /// A tab closed or moving to another window lets go of the keyboard: its view may be gone
 /// without saying so (a detached window closed while the desktop had the keyboard), and the
 /// keys mustn't keep going to it. The view in the window it moves to takes it again on focus.
 pub fn let_go(id: u32) {
-    #[cfg(windows)]
     grab::want(id, false);
-    #[cfg(not(windows))]
-    let _ = id;
+}
+
+/// Tab `id`'s view has the keyboard (`on`) or not any more: the tab whose view has it now. The
+/// latest counts: moving between two desktops sends one's "off" and the other's "on", which may
+/// arrive in either order.
+fn holder(id: u32, on: bool) -> Option<u32> {
+    static WANT: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+    let mut want = WANT.lock().unwrap();
+    want.retain(|&w| w != id);
+    if on {
+        want.push(id);
+    }
+    want.last().copied()
+}
+
+/// GDK's keyboard grab takes every key from the system while a desktop has the keyboard: on X11
+/// from the window manager, on Wayland by asking the compositor to leave its shortcuts alone
+/// (GNOME asks the person first, and its Super+Esc takes them back). The keys then reach the
+/// view as any other, in order, and it sends them on (Rdp.svelte).
+///
+/// The pointer isn't grabbed, so a click in another window leaves. Wayland sends the keys there
+/// by itself. X11 wouldn't, and GDK says nothing of it (it takes the grab for the focus), so what
+/// is typed in the other window would go to the desktop: `follow` watches which window is active.
+#[cfg(target_os = "linux")]
+mod grab {
+    use gtk::gdk::SeatCapabilities;
+    use gtk::glib::{ControlFlow, MainContext, timeout_add_local};
+    use gtk::prelude::*;
+    use std::cell::{Cell, RefCell};
+    use std::time::Duration;
+
+    thread_local! {
+        /// The window whose desktop has the keyboard (the main thread's, as all of GTK).
+        static WINDOW: RefCell<Option<gtk::ApplicationWindow>> = const { RefCell::new(None) };
+        /// Counts the changes: an earlier one's watch stops at the next.
+        static TURN: Cell<u32> = const { Cell::new(0) };
+    }
+
+    pub fn grab(window: &tauri::Window, id: u32, on: bool) {
+        if on {
+            WINDOW.set(window.gtk_window().ok());
+        }
+        want(id, on);
+    }
+
+    /// Tab `id`'s view has the keyboard (`on`) or not any more; the grab follows.
+    pub fn want(id: u32, on: bool) {
+        let held = super::holder(id, on).is_some();
+        // At once on the main thread, where the commands run; GTK takes no other.
+        MainContext::default().invoke(move || follow(held));
+    }
+
+    /// The window the window manager calls active, on X11.
+    fn active(w: &gtk::gdk::Window) -> Option<gtk::gdk::Window> {
+        use gtk::glib::translate::{ToGlibPtr, from_glib_full};
+        // SAFETY: a plain query GTK 3's bindings leave out; the window it returns, if any, is ours to free.
+        unsafe { from_glib_full(gtk::gdk::ffi::gdk_screen_get_active_window(w.screen().to_glib_none().0)) }
+    }
+
+    /// Holds the grab while a desktop has the keyboard and lets go once none has. On X11 it looks
+    /// 20 times a second whether the window is still the active one, and lets go when it isn't:
+    /// GDK then tells the view it lost the keyboard. The same look grabs late when the window
+    /// manager still had the keyboard itself (Alt+Tab into xtermium, the Alt not let go yet).
+    fn follow(held: bool) {
+        let turn = TURN.get().wrapping_add(1);
+        TURN.set(turn);
+        let Some(window) = WINDOW.with_borrow(Clone::clone) else { return };
+        let Some(seat) = window.display().default_seat() else { return };
+        if !held {
+            WINDOW.set(None);
+            return seat.ungrab();
+        }
+        // Only the keyboard: with the pointer too, GDK wouldn't ask a Wayland compositor for its
+        // shortcuts, and no click could leave the window.
+        let take = move |w: &gtk::gdk::Window| seat.grab(w, SeatCapabilities::KEYBOARD, true, None, None, None) == gtk::gdk::GrabStatus::Success;
+        if window.display().type_().name() != "GdkX11Display" {
+            window.window().as_ref().map(take);
+            return;
+        }
+        let mut ours = false;
+        let mut look = move || {
+            let Some(w) = window.window() else { return };
+            // None from a window manager that doesn't say: no grab then, as nothing would end it.
+            let active = active(&w).as_ref() == Some(&w);
+            if active && !ours {
+                ours = take(&w);
+            } else if !active && ours {
+                ours = false;
+                if let Some(seat) = w.display().default_seat() {
+                    seat.ungrab();
+                }
+            }
+        };
+        look();
+        timeout_add_local(Duration::from_millis(50), move || {
+            if TURN.get() != turn {
+                return ControlFlow::Break;
+            }
+            look();
+            ControlFlow::Continue
+        });
+    }
+}
+
+/// macOS turns its own shortcuts off (⌘Tab, ⌘Space, Mission Control's) while a desktop has the
+/// keyboard, as SDL does for its games: the keys then reach the view as any other, and it sends
+/// them on (Rdp.svelte). An event tap would do it through public calls, but only after the
+/// person gave xtermium Accessibility access to every key typed on the Mac.
+///
+/// The two calls aren't public, so they are looked up: on a macOS without them the shortcuts
+/// stay the Mac's, and nothing else changes. The system turns them on again if xtermium dies.
+#[cfg(target_os = "macos")]
+mod grab {
+    use std::ffi::{CStr, c_int, c_void};
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+
+    pub fn grab(_: &tauri::Window, id: u32, on: bool) {
+        want(id, on);
+    }
+
+    /// Tab `id`'s view has the keyboard (`on`) or not any more; the shortcuts follow.
+    pub fn want(id: u32, on: bool) {
+        static OFF: AtomicBool = AtomicBool::new(false);
+        let off = super::holder(id, on).is_some();
+        if OFF.swap(off, SeqCst) != off {
+            shortcuts(!off);
+        }
+    }
+
+    fn shortcuts(on: bool) {
+        // SAFETY: a lookup by name in what the process has loaded (AppKit brings these in).
+        let find = |name: &CStr| unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr()) };
+        let (connection, mode) = (find(c"_CGSDefaultConnection"), find(c"CGSSetGlobalHotKeyOperatingMode"));
+        if connection.is_null() || mode.is_null() {
+            return;
+        }
+        // SAFETY: the signatures SDL declares for them (SDL_cocoakeyboard.m); 0 is on, 1 off.
+        unsafe {
+            let connection: extern "C" fn() -> c_int = std::mem::transmute::<*mut c_void, _>(connection);
+            let mode: extern "C" fn(c_int, c_int) -> c_int = std::mem::transmute::<*mut c_void, _>(mode);
+            mode(connection(), c_int::from(!on));
+        }
+    }
 }
 
 /// A low-level keyboard hook takes the Windows keys and the system's shortcuts (Alt+Tab,
@@ -628,7 +765,7 @@ mod grab {
     use std::sync::OnceLock;
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed, Ordering::SeqCst};
     use std::sync::mpsc::{Sender, channel};
-    use tauri::AppHandle;
+    use tauri::Manager as _;
     use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, WPARAM};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -640,9 +777,6 @@ mod grab {
     static GRAB: AtomicBool = AtomicBool::new(false);
     /// The tab whose desktop gets the keys (or last got them: releases still go there).
     static TAB: AtomicU32 = AtomicU32::new(0);
-    /// The views that have the keyboard, the latest last: keys go to that one. Moving between
-    /// two desktops sends one's "off" and the other's "on", which may arrive in either order.
-    static WANT: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
     /// The keys taken on their way down, by virtual key: their releases are taken too.
     static HELD: [AtomicBool; 256] = [const { AtomicBool::new(false) }; 256];
     /// Where the hook hands the keys it takes: the key's code, and down or up.
@@ -650,14 +784,14 @@ mod grab {
     /// The thread that sets and removes the hook, 0 before it's there.
     static HOOK_THREAD: AtomicU32 = AtomicU32::new(0);
 
-    pub fn grab(app: &AppHandle, id: u32, on: bool) {
+    pub fn grab(window: &tauri::Window, id: u32, on: bool) {
         want(id, on);
         let (tx, rx) = channel();
         if on && TAKEN.set(tx).is_ok() {
             // The hook must answer Windows at once: one that keeps it waiting is dropped without
             // a word, and the Windows key then opens the Start menu here. So it only hands the
             // key over, and this thread passes it on.
-            let app = app.clone();
+            let app = window.app_handle().clone();
             std::thread::spawn(move || {
                 for (code, down) in rx {
                     crate::desktop_input(&app, TAB.load(Relaxed), super::Input::Key { code, down });
@@ -683,14 +817,7 @@ mod grab {
 
     /// Tab `id`'s view has the keyboard (`on`) or not any more; the hook follows.
     pub fn want(id: u32, on: bool) {
-        let last = {
-            let mut want = WANT.lock().unwrap();
-            want.retain(|&w| w != id);
-            if on {
-                want.push(id);
-            }
-            want.last().copied()
-        };
+        let last = super::holder(id, on);
         if let Some(t) = last {
             TAB.store(t, Relaxed);
         }
@@ -1077,6 +1204,15 @@ mod tests {
         assert_eq!(super::split_user(r".\Administrator"), ("".into(), "Administrator".into()));
         assert_eq!(super::split_user(r"CORP\jdoe"), ("CORP".into(), "jdoe".into()));
         assert_eq!(super::split_user("jdoe@corp.example"), ("".into(), "jdoe@corp.example".into()));
+    }
+
+    /// Moving between two desktops tells of one's "off" and the other's "on" in either order: the
+    /// keys follow the one that has the keyboard, and nobody once none has.
+    #[test]
+    fn the_latest_desktop_has_the_keys() {
+        let h = super::holder;
+        assert_eq!((h(1, true), h(2, true), h(1, false), h(2, false)), (Some(1), Some(2), Some(2), None));
+        assert_eq!((h(1, true), h(1, false), h(2, true), h(2, false)), (Some(1), None, Some(2), None));
     }
 
     /// The keyboard hook's scancodes become the codes the view would have sent, and back.
