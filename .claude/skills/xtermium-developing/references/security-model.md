@@ -88,8 +88,7 @@ Tests in the same file: `only_local_callers` (Host and Origin), the oversized-li
 ## Dependencies and advisories
 
 - `cargo audit` accepted advisories (`.cargo/audit.toml`, `rdp/.cargo/audit.toml`): RUSTSEC-2023-0071 (rsa "Marvin" timing; no fixed release; one signature per SSH login), RUSTSEC-2026-0253 (lru `pop()` unsound only if a key's Drop panics; wezterm-term's only cache keys are `[u8; 32]`). `cargo audit` fails on anything new.
-- Warnings only: `adler`, `paste`, `proc-macro-error`, `glib` (Linux).
-- `patches/glib`: glib 0.18.5 with gtk-rs's one-line fix for GHSA-wrw7-89jp-8q8g (a `ponytail:` note: drop it once Tauri moves to glib 0.20 or newer).
+- Warnings only (unmaintained, no known flaw): `adler`, `chrono`, `paste`, `zbus_names`, `zvariant`; in `rdp/`: `atomic-polyfill`, `pin-utils`.
 - Dependabot's `deepmerge` alert has no patched version; it is build-time only, inside vite-plugin-svelte.
 - `rdp/` has its own `Cargo.lock` (IronRDP and russh pin incompatible pre-release crypto crates): dependency fixes go into both lockfiles.
 - Licences: all permissive except the MPL-2.0 crates `serialport`, `cssparser`, `selectors`, `dtoa-short`, `option-ext`, and `unescaper` (MIT OR GPL-3.0-only; MIT taken). `THIRD-PARTY-NOTICES.txt` ships in the installers.

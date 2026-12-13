@@ -219,7 +219,12 @@ pub async fn web_open(
     builder = builder.data_directory(dir);
     // macOS has no data folders: a data store of its own instead (macOS 14+).
     if shared && let Ok(Ok(store)) = crate::vault::unhex(&profile).map(<[u8; 16]>::try_from) {
-        builder = builder.data_store_identifier(store);
+        // Not `profile_identifier`, its replacement: that one sets Windows' profile too, and a
+        // website's saved sign-ins there live in the folder above.
+        #[allow(deprecated)]
+        {
+            builder = builder.data_store_identifier(store);
+        }
     }
     builder = builder.incognito(private);
     let proxied = fwd.is_some();
