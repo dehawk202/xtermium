@@ -137,8 +137,13 @@ pub async fn web_open(
     let start = if kvm && cfg!(windows) { Url::parse("about:blank").expect("a fixed address") } else { url };
     let mut builder = WebviewBuilder::new(label(id), WebviewUrl::External(start))
         .background_color(blank)
-        .on_page_load(move |_, p| {
+        .on_page_load(move |w, p| {
             let started = p.event() == PageLoadEvent::Started;
+            // The theme's dark was for the wait only: a page that names no background of its own
+            // counts on a browser's white, and its black text would be lost on the dark.
+            if !started && !kvm {
+                let _ = w.set_background_color(Some(tauri::window::Color(255, 255, 255, 255)));
+            }
             if let Some(o) = OPEN.lock().unwrap().get_mut(&id) {
                 o.loading = started;
             }
