@@ -1734,11 +1734,18 @@ xtermium close 3`}</pre>
       </div>
     </div>
     <p class="weak">{_("Where the sound of RDP desktops plays. Applies the next time a session connects.")}</p>
-    {#if app.os === "windows"}
-      <label class="check" title={_("Off: they act on this computer. Ctrl+Alt+Del and Win+L always do.")}>
-        <input type="checkbox" bind:checked={s.rdp_keyboard} />{_("The Windows key and system shortcuts (Win+E, Alt+Tab) go to the remote desktop while it has the keyboard")}
-      </label>
-    {/if}
+    <label
+      class="check"
+      title={app.os === "windows"
+        ? _("Off: they act on this computer. Ctrl+Alt+Del and Win+L always do.")
+        : app.os === "macos"
+          ? _("Off: they act on this Mac.")
+          : _("Off: they act on this computer. On Wayland your desktop may ask whether to allow it; in GNOME, Super+Esc takes them back.")}
+    >
+      <input type="checkbox" bind:checked={s.rdp_keyboard} />{app.os === "macos"
+        ? _("System shortcuts (⌘Tab, ⌘Space) go to the remote desktop while it has the keyboard; ⌘ is its Windows key")
+        : _("The Windows key and system shortcuts (Win+E, Alt+Tab) go to the remote desktop while it has the keyboard")}
+    </label>
     <label class="check"><input type="checkbox" bind:checked={s.smb_auto_login} />{_("The file panel opens the host's shared folders (SMB) with the desktop's login, without asking")}</label>
   {:else if page === "backup"}
     <h3>{_("Sessions")}</h3>
