@@ -20,6 +20,8 @@ mod kvm;
 mod lock;
 mod broadcast;
 mod paths;
+mod certs;
+mod fido;
 mod prompt;
 mod rdp;
 #[allow(dead_code)] // each binary uses one direction of the protocol
@@ -1251,10 +1253,18 @@ fn forget_key(kind: String, id: String) -> Res<()> {
         match kind.as_str() {
             "rdp" => k.rdp.remove(&id),
             "https" => k.https.remove(&id),
+            "ca" => k.ca.remove(&id),
             _ => k.ssh.remove(&id),
         };
     })
     .map_err(fail)
+}
+
+/// Trusts a certificate authority for the SSH servers `hosts` names (certs.rs); returns its
+/// fingerprint.
+#[tauri::command]
+fn host_ca_add(key: String, hosts: String) -> Res<String> {
+    certs::add_ca(&key, &hosts).map_err(fail)
 }
 
 /// Downloads an image for a sidebar icon. Returns it as a `data:` URL, stored with the session
@@ -2044,6 +2054,10 @@ fn main() {
             // The main window (tauri.conf.json), made here so its browser data is in the data
             // folder too: Tauri's default is the OS's local app data.
             own_bar(tauri::WebviewWindowBuilder::from_config(a.handle(), &a.config().app.windows[0])?).data_directory(config::webview_dir()).build()?;
+            #[cfg(windows)]
+            if let Some(h) = a.get_webview_window("main").and_then(|w| w.hwnd().ok()) {
+                fido::WINDOW.store(h.0 as isize, Relaxed);
+            }
             apply_automation(&a.state::<App>(), a.handle());
             support::setup(a.handle());
             std::thread::spawn(config::sweep_temp);
@@ -2147,6 +2161,7 @@ fn main() {
             ssh_key_create,
             ssh_key_delete,
             known_keys,
+            host_ca_add,
             forget_key,
             fetch_icon,
             fetch_favicon,

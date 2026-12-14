@@ -79,7 +79,10 @@ pub fn parse(text: &str) -> Import {
         host: b.get("hostname").unwrap_or(&b.alias).into(),
         port: b.get("port").and_then(|p| p.parse().ok()).unwrap_or(22),
         user: b.get("user").unwrap_or("").into(),
-        key: b.get("identityfile").unwrap_or("").into(),
+        // A certificate is found beside its key, so one given alone names the key too.
+        // ponytail: a `CertificateFile` kept elsewhere is left out; it would take a field of its
+        // own on every login.
+        key: b.get("identityfile").or_else(|| b.get("certificatefile")?.strip_suffix("-cert.pub")).unwrap_or("").into(),
         ..Default::default()
     };
     let mut out = Import::default();
@@ -301,6 +304,17 @@ Host *.example
         );
         assert_eq!((t[1].kind, t[1].bind.as_str(), t[1].listen_port), (TunnelKind::Dynamic, "0.0.0.0", 1080));
         assert_eq!(t[1].ssh.host, "192.0.2.15");
+    }
+
+    #[test]
+    fn a_certificate_names_its_key() {
+        let key = |text: &str| {
+            let Kind::Ssh(s) = parse(text).sessions.remove(0).kind else { panic!() };
+            s.target.key.here().to_string()
+        };
+        assert_eq!(key("Host a\n    CertificateFile ~/.ssh/id_work-cert.pub\n"), "~/.ssh/id_work");
+        assert_eq!(key("Host a\n    IdentityFile ~/.ssh/id_x\n    CertificateFile ~/certs/x.pub\n"), "~/.ssh/id_x");
+        assert_eq!(key("Host a\n    CertificateFile ~/certs/x.pub\n"), "");
     }
 
     #[test]

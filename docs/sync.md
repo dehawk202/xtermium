@@ -11,7 +11,7 @@ All files are in the data folder (`~/.xtermium`, or `XTERMIUM_HOME`).
 | File | Synced | Contents |
 |---|---|---|
 | `sessions.xtm` | yes | sessions, folders (with tags), logins, tunnels, snippets, saved layouts and workspaces, sealed under the data key |
-| `known.xtm` | yes | trusted SSH host keys, RDP server keys and BMC certificates, sealed under the data key |
+| `known.xtm` | yes | trusted SSH host keys, certificate authorities for SSH servers, RDP server keys and BMC certificates, sealed under the data key |
 | `recovery.key` | yes | the data key, sealed under a key derived from the recovery passphrase |
 | `settings.xtm` | only when ticked | this device's look and defaults (including the default SSH password); a copy without this device's own fields goes, see [Optional files](#optional-files) |
 | `logins.xtm` | only when ticked | passwords remembered at a prompt |
@@ -118,7 +118,7 @@ Four ticks in Settings › Account and sync (`sync_settings`, `sync_backgrounds`
 |---|---|---|---|
 | `settings` | 256 KiB | Settings (look and defaults) | `settings.xtm`'s TOML without this device's own fields (below) |
 | `logins` | 1 MiB | Saved logins and passwords | `logins.xtm`'s TOML (`[[login]]` tables) |
-| `ssh-keys` | 1 MiB | SSH keys | TOML `[[key]]` tables (`name`, `private`, `public`): the key pairs in `~/.ssh` as `sshkeys::bundle` finds them, the files' text unchanged (a passphrase-protected key stays protected by its passphrase too) |
+| `ssh-keys` | 1 MiB | SSH keys | TOML `[[key]]` tables (`name`, `private`, `public`): the key pairs in `~/.ssh` as `sshkeys::bundle` finds them, the files' text unchanged (a passphrase-protected key stays protected by its passphrase too). A certificate beside a key (`<name>-cert.pub`) stays home: authorities renew it often, and pulling never replaces a file, so the copy would only go stale |
 | `background` | 3.5 MiB (3 670 016 bytes) | Backgrounds | the text of `background.xtm`: a `data:` URL or shader source, or empty for none. `background-sidebar` and `background-bar` are no longer sent or read by the app |
 
 - **Absent means not synced by that device.** A file is in a `PUT` only when its tick is on and the file exists. The server keeps nothing for a missing one in the new revision (a revision is a whole snapshot, never a merge), and `GET` returns only the files the current revision has. So a device that leaves a tick off drops the cloud's copy of that file when it uploads; a device that has it ticked sends it again at its next sync.

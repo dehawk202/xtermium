@@ -2417,6 +2417,9 @@
           <label class="check"><input type="checkbox" bind:checked={p.remember} />{_("Remember the password")}</label>
         {/if}
         <div class="row"><button class="primary" onclick={() => answer(true)}>{_("Continue")}</button><button onclick={() => answer(false)}>{_("Cancel")}</button></div>
+      {:else if p.title === "Touch your security key"}
+        <!-- Nothing to answer here, only on the key (fido.rs): it closes by itself once touched. -->
+        <div class="row"><Icon name="loader-alt" spin /><span class="weak grow">{_("Waiting for the security key…")}</span><button onclick={() => answer(false)}>{_("Cancel")}</button></div>
       {:else}
         <!-- Enter trusts a host, server or BMC seen for the first time, as ssh's "yes" does (the
              owner's call), and the new key of one that changed, whose question shows the old and

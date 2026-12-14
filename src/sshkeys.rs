@@ -1,6 +1,7 @@
 //! Settings › SSH keys: the key pairs in `~/.ssh` (where SSH sessions look for keys), their public
 //! halves to copy onto servers, and new pairs made here.
 
+use crate::certs;
 use anyhow::{Context, Result, bail};
 use russh::keys::ssh_key::LineEnding;
 use russh::keys::{Algorithm, EcdsaCurve, HashAlg, PrivateKey, PublicKey};
@@ -23,8 +24,10 @@ pub struct Key {
     pub encrypted: bool,
     /// How safe the key type and size are (`strength`): "quantum" (post-quantum hybrid),
     /// "broken" (crackable or refused by current OpenSSH), "weak" (usable, below today's guidance
-    /// for new keys) or "" (sound classical key).
+    /// for new keys), "hardware" (on a FIDO2 security key) or "" (sound classical key).
     pub strength: &'static str,
+    /// The certificate beside it, `<name>-cert.pub`.
+    pub cert: Option<certs::Info>,
 }
 
 /// What Settings › SSH keys lists: the folder, the keys, and the comment a new key gets.
@@ -67,7 +70,7 @@ fn info(name: String, key: &PublicKey, comment: &str, encrypted: bool) -> Key {
     key.set_comment(comment.as_str());
     let (kind, fingerprint) = (key.algorithm().to_string(), key.fingerprint(HashAlg::Sha256).to_string());
     let strength = strength(&key);
-    Key { name, kind, comment, fingerprint, public: key.to_openssh().unwrap_or_default(), encrypted, strength }
+    Key { name, kind, comment, fingerprint, public: key.to_openssh().unwrap_or_default(), encrypted, strength, cert: None }
 }
 
 /// Grades a public key: ML-DSA hybrids are post-quantum; DSA (1024-bit, dropped by OpenSSH 9.8)
@@ -76,6 +79,7 @@ fn strength(key: &PublicKey) -> &'static str {
     match key.algorithm() {
         Algorithm::MlDsa44Ed25519 | Algorithm::MlDsa87P384 => "quantum",
         Algorithm::Dsa => "broken",
+        Algorithm::SkEd25519 | Algorithm::SkEcdsaSha2NistP256 => "hardware",
         Algorithm::Rsa { .. } => match key.key_data().rsa().map_or(0, |k| k.key_size()) {
             0..2048 => "broken",
             2048..3072 => "weak",
@@ -128,7 +132,8 @@ pub fn list() -> Result<Keys> {
         let public = public.and_then(|l| PublicKey::from_openssh(l.trim()).ok());
         let comment = private.as_ref().map(|k| AsRef::<str>::as_ref(k.comment()).to_string()).unwrap_or_default();
         if let Some(p) = public.as_ref().or(private.as_ref().map(|k| k.public_key())) {
-            keys.push(info(name, p, &comment, encrypted));
+            let cert = std::fs::read_to_string(certs::beside(&dir.join(&name))).ok().map(|text| certs::info(&text, p.key_data()));
+            keys.push(Key { cert, ..info(name, p, &comment, encrypted) });
         }
     }
     Ok(Keys { dir: dir.display().to_string(), keys, comment: whoami() })
@@ -234,12 +239,13 @@ fn write_new(path: &std::path::Path, data: &[u8], secret: bool) -> Result<()> {
     Ok(())
 }
 
-/// Deletes the key pair `name` (its `.pub` too).
+/// Deletes the key pair `name` (its `.pub` and its certificate too).
 pub fn delete(name: &str) -> Result<()> {
     valid(name)?;
     let dir = dir()?;
     std::fs::remove_file(dir.join(name)).with_context(|| format!("deleting {name}"))?;
     let _ = std::fs::remove_file(dir.join(format!("{name}.pub")));
+    let _ = std::fs::remove_file(certs::beside(&dir.join(name)));
     Ok(())
 }
 
@@ -285,6 +291,9 @@ mod tests {
         let made = |a: Algorithm| strength(PrivateKey::random(&mut rand::rng(), a).unwrap().public_key());
         assert_eq!(made(Algorithm::Ed25519), "");
         assert_eq!(made(Algorithm::MlDsa44Ed25519), "quantum");
+        for k in crate::fido::tests::keys() {
+            assert_eq!(strength(k.public_key()), "hardware");
+        }
     }
 
     /// The keys folder is the one Settings names, `~` expanded, and `~/.ssh` when it names none.

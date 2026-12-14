@@ -123,6 +123,20 @@ The macOS build is signed and notarized (since v0.10.0), but nobody has run thes
   key typed in a shell reached the desktop only while its tab was ticked); text typed in a
   terminal didn't show in that desktop's field, which a real Windows host should be tried for.
 
+## SSH certificates and security keys
+
+Certificates (valid, expired, early, wrong login, unknown authority, a server's) and security keys
+held by an agent were seen working against a real OpenSSH 10.0 server on 2026-12-14, the security
+key being OpenSSH's software one (`sk-dummy.so`). Still to see:
+
+- A real security key signing directly on Windows (`id_ed25519_sk`, `id_ecdsa_sk`): the touch, the
+  PIN of a key made with `-O verify-required`, and the dialog coming over the right window, a
+  detached one too. Windows 11 build 26300 kept its dialog up after a cancel and past its timeout,
+  with no key plugged in: how other builds do, and whether it takes the key back after that.
+- A real security key through the Windows OpenSSH agent, Pageant, and ssh-agent on Linux and macOS.
+- A certificate in Pageant.
+- A tunnel or a tab reconnecting by itself with a security key: one question for each drop.
+
 ## Tabs and workspaces
 
 - "Only this workspace's tabs" with a website or BMC console tab open in the workspace left
