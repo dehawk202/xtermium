@@ -124,6 +124,8 @@ pub struct Settings {
     pub ssh_compression: bool,
     /// RDP picture quality against speed: 0 quality, 1 balanced, 2 speed. Sessions can have their own.
     pub rdp_quality: u8,
+    /// Threads that decode RDP pictures (RemoteFX tiles), on this device; 0 for one per core.
+    pub rdp_threads: u16,
     /// What crosses the shared clipboard of RDP tabs: 1 this computer's to the desktop, 2 the
     /// desktop's to here, 3 both, 0 nothing (rdp.rs `TO_DESKTOP`, `FROM_DESKTOP`).
     pub rdp_clipboard: u8,
@@ -457,6 +459,7 @@ impl Default for Settings {
             ssh_keepalive: 30,
             ssh_compression: false,
             rdp_quality: 0,
+            rdp_threads: 0,
             rdp_clipboard: 3,
             rdp_sound: 0,
             rdp_keyboard: true,
@@ -584,6 +587,7 @@ impl Settings {
         self.workspace = from.workspace.clone();
         self.start_at_login = from.start_at_login;
         self.high_priority = from.high_priority;
+        self.rdp_threads = from.rdp_threads;
         self.ssh_password = from.ssh_password.clone();
         self.custom_css = from.custom_css.clone();
         (self.open_in, self.sidebar_sort) = (from.open_in.clone(), from.sidebar_sort.clone());

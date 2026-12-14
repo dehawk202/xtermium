@@ -105,6 +105,11 @@ The macOS build is signed and notarized (since v0.10.0), but nobody has run thes
   picture and the saved-password login were seen right against the
   `scottyhardy/docker-remote-desktop` container on 2026-11-14 (helper on the individual IronRDP
   crates, no vendored patches); that container never answered a resize.
+- H.264 (since 2026-12-14). Seen against xrdp 0.10 with x264, on Windows and on Ubuntu 26.04, and a
+  test stream on Ubuntu 22.04 to 26.04, Debian 12, Fedora and Arch. Still to see: a Windows host that
+  sends it (AVC444 too), GNOME with a graphics card that encodes it, and a Mac showing a desktop.
+- RDP sound from a real Windows host. From GNOME 50 on Ubuntu 26.04 it was recorded at the client's
+  speakers on 2026-12-14: whole with ordinary video, a few short gaps with the heaviest.
 - The shared clipboard on macOS and Linux (text and pictures both ways, files to the desktop),
   and files from the desktop pasted in Explorer on Windows with the current helper.
 - The Windows shortcuts on the desktop (Win+E, Alt+Tab, Alt+F4) with a key remapper running,
