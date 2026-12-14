@@ -28,7 +28,9 @@ xtermium has an MCP server and a command line that call the same tools: open ses
 | Protocol | MCP over HTTP, `POST /mcp` only |
 | CLI | `xtermium <command>`, JSON output, `xtermium help` lists everything; needs Settings › MCP on |
 | Locked | every tool answers "xtermium is locked. Unlock it on this computer to use the MCP server and the command line." |
-| Never shown | passwords, AI-agent sessions and tabs |
+| Refused | "… is read only for assistants and scripts": the person set that rule (session editor, Settings › MCP). Out of the box the rule is Ask first: anything that acts waits for their yes. "The person at this computer said no", or nobody answered in 2 minutes: don't retry or look for a way round, ask them |
+| Recorded | every call, in Settings › Agent activity on that computer (typed text, keys and scripts by length only) |
+| Never shown | passwords, AI-agent sessions and tabs, the rules and the activity record |
 
 > Anything that has the token can open your sessions, type into your terminals and start tunnels, as you. Keep it like a password. Web pages are always refused.
 

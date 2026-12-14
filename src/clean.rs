@@ -381,6 +381,7 @@ impl Settings {
         }
         self.ssh_keepalive = self.ssh_keepalive.min(3600);
         self.rdp_quality = self.rdp_quality.min(2);
+        self.rdp_threads = self.rdp_threads.min(256);
         if !crate::settings::COOP_IDLE.contains(&self.coop_idle) {
             self.coop_idle = d.coop_idle;
         }
@@ -390,6 +391,11 @@ impl Settings {
             self.automation_port = d.automation_port;
         }
         self.automation_token.retain(|c| c.is_ascii_hexdigit());
+        // "Default" means this setting, so here it says nothing: the strictest, as any value that
+        // isn't a rule (config.rs `AgentRule`).
+        if self.agent_rule == crate::config::AgentRule::Default {
+            self.agent_rule = crate::config::AgentRule::Read;
+        }
         self.sync_token = host(&self.sync_token);
         self.sync_email = host(&self.sync_email);
         self.sidebar_width = self.sidebar_width.clamp(180, 640);

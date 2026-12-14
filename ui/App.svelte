@@ -5,11 +5,12 @@
   import { invoke } from "@tauri-apps/api/core";
   import { listen } from "@tauri-apps/api/event";
   import { getCurrentWebview } from "@tauri-apps/api/webview";
-  import { bindings, cell, chord, DIRECTIONS, EDGES, even, fill as fillIn, follow, MOVES, neighbour, nudge, resize as resized, placeholders, quickConnect, tile, tileRows, zoomed, type Filter, type Sizes } from "./lib/actions";
-  import { addressSession, broadcasts, COLORS, isDesktop, joinsBroadcast, newSession, openUrl, seeThrough, type CoopRemote, type Meta, type SavedLayout, type Session, type Snippet, type Update } from "./lib/api";
+  import { bindings, cell, chord, DIRECTIONS, EDGES, even, fill as fillIn, follow, MOVES, neighbour, nudge, resize as resized, placeholders, tile, tileRows, zoomed, type Filter, type Sizes } from "./lib/actions";
+  import { AGENT_DOES, broadcasts, COLORS, isDesktop, joinsBroadcast, newSession, openUrl, seeThrough, type AgentAnswer, type AgentQuestion, type CoopRemote, type Meta, type SavedLayout, type Session, type Snippet, type Update } from "./lib/api";
   import Guide, { guideRows, type Step } from "./lib/Guide.svelte";
   import Logo from "./lib/Logo.svelte";
   import Account from "./lib/Account.svelte";
+  import AgentAsk from "./lib/AgentAsk.svelte";
   import { backgroundOf } from "./lib/backdrop";
   import Coop from "./lib/Coop.svelte";
   import Export from "./lib/Export.svelte";
@@ -141,6 +142,20 @@
     const at = prompts.findIndex((p) => p.id === id);
     if (at >= 0) prompts.splice(at, 1);
   });
+  // An assistant or script asks first (src/agent_guard.rs): one question at a time, the oldest. The
+  // ones already waiting when this window starts are fetched.
+  let asks = $state<AgentQuestion[]>([]);
+  const addAsk = (q: AgentQuestion) => void (asks.some((a) => a.id === q.id) || asks.push(q));
+  listen<AgentQuestion>("agent-ask", ({ payload: q }) => {
+    addAsk(q);
+    if (!document.hasFocus()) notify(_("An assistant is waiting for your answer"), `${_(q.who)}: ${_(AGENT_DOES[q.tool] ?? q.tool)}`);
+  }).then(() => invoke<AgentQuestion[]>("agent_questions").then((l) => l.forEach(addAsk)));
+  const dropAsk = (id: number) => (asks = asks.filter((a) => a.id !== id));
+  listen<number>("agent-ask-gone", ({ payload: id }) => dropAsk(id));
+  function answerAsk(id: number, answer: AgentAnswer) {
+    invoke("agent_answer", { id, answer }).catch((e) => (app.status = String(e)));
+    dropAsk(id);
+  }
   // boot() loads the language before the first draw; this follows changes in Settings.
   $effect(() => void (ready && setLanguage(app.settings?.language ?? "")));
 
@@ -316,11 +331,9 @@
 
   // Automation (Settings > MCP) opens sessions here and gets the tab id once it exists.
   const automationOpens = new Map<number, number>(); // tab key → request
-  // `session`: saved or a shell; `address`: "user@host" and the like, as the palette takes them.
-  listen<{ req: number; session: Session | null; address: string | null }>("automation-open", (e) => {
-    const addr = e.payload.address === null ? null : quickConnect(e.payload.address);
-    const session = e.payload.session ?? (addr && addressSession(addr));
-    const key = session ? open(session) : undefined;
+  // `session`: a saved one, a shell, a website or a typed address.
+  listen<{ req: number; session: Session }>("automation-open", (e) => {
+    const key = open(e.payload.session);
     if (key === undefined) invoke("automation_opened", { req: e.payload.req, id: 0 });
     else automationOpens.set(key, e.payload.req);
   });
@@ -2400,6 +2413,9 @@
         <div class="row"><button onclick={startOver}><Icon name="trash" />{_("Start over")}</button></div>
       </details>
     </Modal>
+  {/if}
+  {#if asks.length && !lock.locked}
+    {#key asks[0].id}<AgentAsk q={asks[0]} onanswer={(a) => answerAsk(asks[0].id, a)} />{/key}
   {/if}
   {#if prompts.length}
     {@const p = prompts[0]}

@@ -95,7 +95,66 @@ export const MCP_TOOLS = ["claude", "codex"];
 /** The agent tools whose sessions can turn skills off (src/agent_mcp.rs `SKILL_TOOLS`). */
 export const SKILL_TOOLS = ["claude", "codex", "omp"];
 /** `color`: `#rrggbb` or "" (folder's, else the kind's). `icon`: a built-in icon name, a `data:` image, or "". */
-export type Session = { /** Its own id (src/config.rs `Store::ids`): the same through a rename or a move. */ id: string; name: string; folder: string; kind: Kind; style: Style; color: string; icon: string; /** A built-in icon doesn't move on hover. */ still?: boolean; notes: string; /** When it was made or last changed, in ms since 1970 (the backend stamps it on save). */ modified?: number };
+export type Session = { /** Its own id (src/config.rs `Store::ids`): the same through a rename or a move. */ id: string; name: string; folder: string; kind: Kind; style: Style; color: string; icon: string; /** A built-in icon doesn't move on hover. */ still?: boolean; notes: string; /** What assistants and scripts may do with it (AGENT_RULES); none: Settings › MCP says. */ agent_rule?: AgentRule; /** When it was made or last changed, in ms since 1970 (the backend stamps it on save). */ modified?: number };
+/** What AI assistants and scripts may do (src/config.rs `AgentRule`); "" on a session: the default in Settings › MCP. */
+export type AgentRule = "" | "read" | "ask" | "allow";
+export const AGENT_RULES: [AgentRule, string][] = [["allow", N_("Allow")], ["ask", N_("Ask first")], ["read", N_("Read only")]];
+/** An assistant waiting for a yes (src/agent_guard.rs `Question`). `what`: all it would do, with what doesn't show
+ *  written out; `tab`: it can be allowed for the tab; `until`: when it counts as denied, in ms since 1970. */
+export type AgentQuestion = { id: number; who: string; tool: string; targets: { name: string; host: string }[]; what: string; tab: boolean; until: number };
+export type AgentAnswer = "once" | "tab" | "deny";
+/** What a tool that acts does, for the question (src/agent_guard.rs `ACTING`, whose test checks they're all here). */
+export const AGENT_DOES: Record<string, string> = {
+  run: N_("Run a command"),
+  type: N_("Type text"),
+  key: N_("Press keys"),
+  click: N_("Click"),
+  move: N_("Move the pointer"),
+  drag: N_("Drag"),
+  scroll: N_("Scroll"),
+  open: N_("Open a tab"),
+  close: N_("Close the tab"),
+  focus: N_("Bring the tab to the front"),
+  reconnect: N_("Connect the tab again"),
+  detach: N_("Move the tab to a window of its own"),
+  attach: N_("Put the tab back in the main window"),
+  screenshot: N_("Save a picture to a file on this computer"),
+  web_click: N_("Click something on the page"),
+  web_fill: N_("Fill in a field on the page"),
+  web_go: N_("Go to another address"),
+  web_eval: N_("Run a script in the page"),
+  upload: N_("Copy a file from this computer to the host"),
+  download: N_("Copy a file from the host to this computer"),
+  session_save: N_("Save a session"),
+  session_delete: N_("Delete a session, and its rule for assistants with it"),
+  folder_save: N_("Change a folder"),
+  move_to_workspace: N_("Move sessions to another workspace"),
+  workspace_switch: N_("Switch to another workspace"),
+  workspace_clone: N_("Copy a workspace"),
+  workspace_sync: N_("Bring one workspace's sessions into another"),
+  restore_point_take: N_("Keep a restore point"),
+  layout_open: N_("Open a saved layout"),
+  snippet_save: N_("Save a snippet"),
+  snippet_delete: N_("Delete a snippet"),
+  tunnel_save: N_("Save a tunnel"),
+  tunnel_start: N_("Start a tunnel"),
+  tunnel_stop: N_("Stop a tunnel"),
+  tunnel_delete: N_("Delete a tunnel"),
+};
+/** A row of the activity log (src/agent_log.rs): `count` calls alike from `at` to `last`; `chars`: how long the text was that isn't kept. */
+export type AgentRow = { at: number; last: number; who: string; tool: string; place: string; what: string; chars?: number; outcome: string; count: number };
+/** How a call ended, and the colour it's said in. */
+export const AGENT_OUTCOMES: Record<string, [string, string]> = {
+  done: [N_("Done"), "weak"],
+  failed: [N_("Failed"), "warn"],
+  refused: [N_("Refused by a rule"), "error"],
+  denied: [N_("Denied by you"), "error"],
+  unanswered: [N_("Not answered: denied"), "error"],
+  cancelled: [N_("Cancelled"), "warn"],
+  locked: [N_("Refused: locked"), "error"],
+};
+/** Names the backend gives callers (src/automation.rs), translated where they're shown. */
+export const AGENT_NAMES = [N_("Command line"), N_("Unknown assistant")];
 export type TunnelKind = "Local" | "Remote" | "Dynamic";
 export type Tunnel = {
   name: string;
@@ -168,6 +227,8 @@ export type Settings = {
   ssh_keepalive: number;
   ssh_compression: boolean;
   rdp_quality: number;
+  /** Threads that decode RDP pictures on this device; 0 for one per core. */
+  rdp_threads: number;
   /** What crosses RDP's shared clipboard: 1 this computer's to the desktop, 2 the desktop's here, 3 both, 0 nothing. */
   rdp_clipboard: number;
   /** Where RDP desktops' sound plays: 0 on this computer, 1 on the remote computer, 2 nowhere. */
@@ -182,6 +243,9 @@ export type Settings = {
   /** Listen on every network interface (0.0.0.0) rather than only on this computer. */
   automation_network: boolean;
   automation_token: string;
+  /** What assistants and scripts may do where a session doesn't say, and whether what they did is recorded. */
+  agent_rule: AgentRule;
+  agent_log: boolean;
   /** Cloud sync (docs/sync.md): on while signed in; the server ("" = xtermium's), the account's token and email. */
   sync: boolean;
   sync_token: string;
@@ -554,7 +618,7 @@ export const RDP_QUALITY = [
   { name: N_("Speed"), note: N_("Compressed, fewer colours and a plain desktop, for slow or distant links.") },
 ];
 
-/** A session for an address typed in the palette or sent by automation (actions.ts `quickConnect`). */
+/** A session for an address typed in the palette (actions.ts `quickConnect`; automation's: src/automation.rs `quick_connect`). */
 export function addressSession(a: { type: "ssh" | "rdp" | "telnet" | "vnc"; host: string; port: number; user: string }): Session {
   const label = `${a.user ? a.user + "@" : ""}${a.host}:${a.port}`;
   const s = newSession(a.type, "", label);

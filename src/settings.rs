@@ -124,6 +124,8 @@ pub struct Settings {
     pub ssh_compression: bool,
     /// RDP picture quality against speed: 0 quality, 1 balanced, 2 speed. Sessions can have their own.
     pub rdp_quality: u8,
+    /// Threads that decode RDP pictures (RemoteFX tiles), on this device; 0 for one per core.
+    pub rdp_threads: u16,
     /// What crosses the shared clipboard of RDP tabs: 1 this computer's to the desktop, 2 the
     /// desktop's to here, 3 both, 0 nothing (rdp.rs `TO_DESKTOP`, `FROM_DESKTOP`).
     pub rdp_clipboard: u8,
@@ -145,6 +147,11 @@ pub struct Settings {
     pub automation_network: bool,
     /// Every request must carry this (`Authorization: Bearer …`). Made by the UI when turned on.
     pub automation_token: String,
+    /// What assistants and scripts may do where a session doesn't say: sessions left on Default,
+    /// local shells, typed addresses, and xtermium's own data (agent_guard.rs).
+    pub agent_rule: crate::config::AgentRule,
+    /// Keep a record of what they did (agent_log.rs).
+    pub agent_log: bool,
     /// Cloud sync (docs/sync.md) of sessions and trusted keys, with xtermium's server: on while
     /// signed in; the signed-in account's token and email.
     pub sync: bool,
@@ -457,6 +464,7 @@ impl Default for Settings {
             ssh_keepalive: 30,
             ssh_compression: false,
             rdp_quality: 0,
+            rdp_threads: 0,
             rdp_clipboard: 3,
             rdp_sound: 0,
             rdp_keyboard: true,
@@ -465,6 +473,8 @@ impl Default for Settings {
             automation_port: 8721,
             automation_network: false,
             automation_token: String::new(),
+            agent_rule: crate::config::AgentRule::Ask,
+            agent_log: true,
             sync: false,
             sync_token: String::new(),
             sync_email: String::new(),
@@ -564,7 +574,7 @@ impl Settings {
     }
 
     /// Copies the fields that belong to this device from `from`: the account and what it syncs,
-    /// automation, being reachable from the account's other computers, start at login and priority
+    /// automation and what it may do, being reachable from the account's other computers, start at login and priority
     /// (a synced copy must not open a listener or change the OS here), the default SSH password (passwords travel only with the saved logins), the
     /// window's layout, the kept custom.css, what the background is (its own file), and the
     /// workspaces' own backgrounds.
@@ -581,9 +591,11 @@ impl Settings {
         self.automation_port = from.automation_port;
         self.automation_network = from.automation_network;
         self.automation_token = from.automation_token.clone();
+        (self.agent_rule, self.agent_log) = (from.agent_rule, from.agent_log);
         self.workspace = from.workspace.clone();
         self.start_at_login = from.start_at_login;
         self.high_priority = from.high_priority;
+        self.rdp_threads = from.rdp_threads;
         self.ssh_password = from.ssh_password.clone();
         self.custom_css = from.custom_css.clone();
         (self.open_in, self.sidebar_sort) = (from.open_in.clone(), from.sidebar_sort.clone());

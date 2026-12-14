@@ -59,6 +59,8 @@ The data folder is `~/.xtermium` (`%USERPROFILE%\.xtermium` on Windows) or `XTER
 | Path and method | only `POST /mcp` (404 / 405 otherwise; 405 answered before the token check) |
 | Token | `Authorization: Bearer <token>`; empty token or mismatch → 401; compared with `same()` (no early exit), also used for the instance secret |
 | Lock | every tool call refused while locked; handshake still answers |
+| Rules | `agent_guard::check`, after the lock: reading always passes; acting follows the strictest rule of the sessions reaching the same host and port (tunnels, gateways and other workspaces included), else Settings › MCP's default; a question ends by an answer, 2 minutes, the lock or the caller hanging up. Hosts are compared as written: a name and its IP address are two |
+| Who calls | `clientInfo` (with each request's `_meta`, or carried by the `Mcp-Session-Id` given at `initialize`): the caller's own word, a label only |
 | Secrets | tools never return passwords; AI-agent sessions and tabs are invisible |
 | Website tabs | driven through their own view (`src/web.rs` `page_*`, `web_*` tools); screenshots through WebView2 DevTools, Windows only |
 

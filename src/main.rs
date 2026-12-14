@@ -4,7 +4,9 @@
 //! The backend: sessions, terminals, SSH/SFTP/RDP and tunnels, exposed to the UI (`ui/`) as
 //! Tauri commands. Terminal and RDP output streams to the UI over per-tab channels.
 
+mod agent_guard;
 mod agent_history;
+mod agent_log;
 mod agent_mcp;
 mod automation;
 mod clean;
@@ -938,7 +940,12 @@ fn replace_all(app: State<App>, window: tauri::Window, text: &str) -> Res<()> {
     let mut settings = settings.ok_or("This file holds sessions only, not a full backup: import it with Import sessions.")?;
     let switching = SWITCHING.lock().unwrap();
     app.snapshot("before-restore")?;
-    keep_device(&mut settings, &app.settings.lock().unwrap());
+    {
+        let mine = app.settings.lock().unwrap();
+        keep_device(&mut settings, &mine);
+        // A backup never loosens what's set here.
+        settings.agent_rule = settings.agent_rule.max(mine.agent_rule);
+    }
     store.sanitize();
     app.set_all(store);
     app.save_store()?;
@@ -1176,6 +1183,7 @@ async fn lock_info() -> lock::Info {
 fn lock_now(handle: AppHandle) -> bool {
     let locked = lock::lock();
     if locked {
+        agent_log::flush();
         let _ = handle.emit("lock", true);
     }
     locked
@@ -1628,8 +1636,11 @@ fn open_rdp(app: State<App>, mut session: Session, out: Channel, width: u16, hei
     };
     // RDP wants an even width; clamp to what servers accept.
     let size = [width.clamp(640, 8192) & !1, height.clamp(480, 8192)];
-    let sound = app.settings.lock().unwrap().rdp_sound;
-    let tab = rdp::RdpTab::open(session, app.prompter.clone(), out, size, quality, sound, password, gateway);
+    let (sound, threads) = {
+        let s = app.settings.lock().unwrap();
+        (s.rdp_sound, s.rdp_threads)
+    };
+    let tab = rdp::RdpTab::open(session, app.prompter.clone(), out, size, quality, sound, threads, password, gateway);
     let id = app.next_id.fetch_add(1, Relaxed);
     app.tabs.lock().unwrap().insert(id, Tab::Rdp(Box::new(tab)));
     Ok(id)
@@ -1975,6 +1986,19 @@ struct PromptMsg {
     input: Option<bool>,
 }
 
+/// Commands answer xtermium's own windows only (ui/main.ts `ownWindow`), never a website tab's view
+/// in them: it sits in the main window, and would otherwise have the same rights.
+fn own_windows(handler: impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static) -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static {
+    move |invoke| {
+        let label = invoke.message.webview_ref().label();
+        if label == "main" || label.starts_with("tab-") {
+            return handler(invoke);
+        }
+        invoke.resolver.reject("not one of xtermium's windows");
+        true
+    }
+}
+
 fn main() {
     // `xtermium <command>` drives the running app from scripts instead of starting another.
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -2070,6 +2094,7 @@ fn main() {
                 loop {
                     tokio::time::sleep(std::time::Duration::from_secs(10)).await;
                     if lock::idle_check() {
+                        agent_log::flush();
                         let _ = handle.emit("lock", true);
                     }
                 }
@@ -2103,8 +2128,12 @@ fn main() {
             });
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![
+        .invoke_handler(own_windows(tauri::generate_handler![
             boot,
+            agent_guard::agent_questions,
+            agent_guard::agent_answer,
+            agent_log::agent_log,
+            agent_log::agent_log_clear,
             explorer_menu,
             set_explorer_menu,
             save_store,
@@ -2247,12 +2276,13 @@ fn main() {
             coop::coop_control,
             coop::coop_decline_control,
             coop::coop_ask_control,
-        ])
+        ]))
         .build(tauri::generate_context!())
         .expect("starting xtermium")
         .run(|h, e| {
             if let tauri::RunEvent::Exit = e {
                 coop::quitting();
+                agent_log::flush();
                 // Closing tabs tells every backend to shut down (remote shells, RDP);
                 // give those background threads a moment before the process goes away.
                 let tabs = std::mem::take(&mut *h.state::<App>().tabs.lock().unwrap());

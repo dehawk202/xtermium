@@ -1004,10 +1004,12 @@ private = \"-----BEGIN OPENSSH PRIVATE KEY-----\"
     fn the_cloud_copy_of_the_settings_has_nothing_of_this_device() {
         let mut mine = Settings {
             font_size: 17.0,
+            rdp_threads: 77,
             sync_token: "tok-secret".into(),
             sync_email: "me@example.com".into(),
             automation: true,
             automation_token: "ab12cd".into(),
+            agent_rule: crate::config::AgentRule::Ask,
             workspace: "Lab".into(),
             ssh_password: "hunter2".into(),
             sync_logins: true,
@@ -1019,7 +1021,11 @@ private = \"-----BEGIN OPENSSH PRIVATE KEY-----\"
             assert!(!text.contains(private), "{private} went into the cloud copy");
         }
         let theirs: Settings = toml::from_str(&text).unwrap();
-        assert!(theirs.font_size == 17.0 && !theirs.automation && !theirs.sync_logins && theirs.background.stamp == 0);
+        // What assistants may do here is this device's to say.
+        let strict = Settings { agent_rule: crate::config::AgentRule::Read, agent_log: false, ..Default::default() };
+        let pulled = theirs.clone().applied_over(&strict);
+        assert!(pulled.agent_rule == strict.agent_rule && !pulled.agent_log);
+        assert!(theirs.font_size == 17.0 && theirs.rdp_threads == 0 && !theirs.automation && !theirs.sync_logins && theirs.background.stamp == 0);
 
         // Applied on another device: its own fields stay, and the copy it makes is the one it got.
         let mut other = Settings::default();

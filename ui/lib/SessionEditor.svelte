@@ -1,7 +1,7 @@
 <script lang="ts">
   import { _, N_ } from "./i18n.svelte";
   import { invoke } from "@tauri-apps/api/core";
-  import { AGENT_EFFORTS, AGENT_MODES, AGENTS, broadcasts, EFFORT_TOOLS, here, KIND_COLOR, MCP_TOOLS, KIND_ICON, KVM_VENDORS, newEndpoint, newKind, SKILL_TOOLS, type Kind, type KindName, type Session } from "./api";
+  import { AGENT_EFFORTS, AGENT_MODES, AGENT_RULES, AGENTS, broadcasts, EFFORT_TOOLS, here, KIND_COLOR, MCP_TOOLS, KIND_ICON, KVM_VENDORS, newEndpoint, newKind, SKILL_TOOLS, type Kind, type KindName, type Session } from "./api";
   import Appearance from "./Appearance.svelte";
   import Ciphers from "./Ciphers.svelte";
   import Endpoint from "./Endpoint.svelte";
@@ -303,6 +303,14 @@
     <span>{_("Folder")}</span>
     <input list="editor-folders" bind:value={s.folder} placeholder="Prod/DB" />
     <datalist id="editor-folders">{#each folders as f (f)}<option value={f}></option>{/each}</datalist>
+    <!-- Assistants and scripts never see AI agents' sessions; and with the server off there are none to rule. -->
+    {#if s.kind.type !== "agent" && (app.settings?.automation || s.agent_rule)}
+      <span>{_("AI assistants")}</span>
+      <select bind:value={() => s.agent_rule ?? "", (v) => (s.agent_rule = v)} title={_("What AI assistants and scripts may do with it through xtermium, here and wherever else the same host and port is reached")}>
+        <option value="">{_("Default ({rule})", { rule: _(AGENT_RULES.find(([id]) => id === app.settings?.agent_rule)?.[1] ?? "") })}</option>
+        {#each AGENT_RULES as [id, name] (id)}<option value={id}>{_(name)}</option>{/each}
+      </select>
+    {/if}
   </div>
   {#if s.kind.type === "agent" && MCP_TOOLS.includes(s.kind.tool)}
     {@render toggles(

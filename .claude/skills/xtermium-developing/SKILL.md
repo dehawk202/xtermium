@@ -100,7 +100,7 @@ Rules from those sections that bite most often:
 
 ### Adding an automation tool and CLI word
 
-1. Schema and description in `automation::tools()` and the handler in `call()` (`src/automation.rs`). `call()` starts with `unlocked()?`, so a new tool respects the lock without extra code; never route around it.
+1. Schema and description in `automation::tools()` and the handler in `call()` (`src/automation.rs`). `call()` starts with `unlocked()?`, so a new tool respects the lock without extra code; never route around it. The rules for assistants (`agent_guard::check`) and the activity log sit right after it: put the tool in `automation::READ_ONLY` or `agent_guard::ACTING` (with words in `ui/lib/api.ts` `AGENT_DOES`), and, if it works on something other than a tab or xtermium's own data, in `World::targets` and `agent_log::summary`.
 2. A CLI word in `src/cli.rs`: `USAGE`, `COMMANDS`, `parse` (and `VALUED` for a flag that takes a value), and a case in the `commands` test.
 3. The list sentence on the Settings › MCP page (`ui/lib/Settings.svelte`).
 4. Its entry on the wiki's AI agents page (the README lists the feature at most, in a line).
@@ -130,6 +130,8 @@ How the tools look from the outside: `xtermium-mcp`.
 | Data folder | one folder (`~/.xtermium` or `XTERMIUM_HOME`), created 0700 on Linux and macOS | `src/config.rs` |
 | Lock | password, PIN (Argon2id hashes), passkey, Windows Hello; `lock.xtm` never sent to the UI, changed only after an unlock; refuses every MCP tool and CLI command while locked | `src/lock.rs`, `src/automation.rs` `unlocked()` |
 | Automation | off by default; bearer token compared in constant time (`same()`); loopback: `Host` must be `127.0.0.1`/`localhost` with the port (DNS rebinding), a non-local `Origin` is refused (web pages); only `POST /mcp`; 16 KiB head and 1 MiB body caps; network mode is HTTPS with a self-signed certificate | `src/automation.rs` |
+| Rules for assistants | each session's rule (allow, ask first, read only; Settings › MCP has the default), checked once for every tool call, the strictest of all sessions reaching the same host and port; no tool sets or shows a rule; the activity log is sealed and keeps no typed text | `src/agent_guard.rs`, `src/agent_log.rs` |
+| Website views | never on xtermium's own pages (`own_page`), and no command answers them (`own_windows`) | `src/web.rs`, `src/main.rs` |
 | Single instance | loopback port plus a per-run secret on the next line of `instance.port`; a message without it is dropped | `src/instance.rs` |
 | Windows | CSP with `frame-ancestors 'none'`; the interface mounts only in `main` and `tab-*` windows, unframed (`ownWindow()`); capabilities limited to those windows | `tauri.conf.json`, `ui/main.ts`, `capabilities/default.json` |
 | SSH and RDP | host and server keys trusted on first use; a changed key is asked about with both fingerprints (Trust focused, as ssh's yes; Reject or Esc refuses) | `src/ssh.rs`, `known.xtm` |
