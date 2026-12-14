@@ -794,7 +794,6 @@
   "The shell doesn't report its folder, so your home folder on the host opens.": "Skallet oppgir ikke mappen sin, så hjemmemappen på verten åpnes.",
   "The shell doesn't report its folder, so the tab's starting folder opens.": "Skallet oppgir ikke mappen sin, så fanens startmappe åpnes.",
   "Open the folder in VS Code": "Åpne mappen i VS Code",
-  "{n} sessions on screen, in this arrangement, with their panes, sizes and tab names. Opening the layout puts each back where it was.": "{n} økter på skjermen i denne ordningen, med ruter, størrelser og fanenavn. Når du åpner layouten, havner hver tilbake der den var.",
   "custom.css changed": "custom.css endret",
   "Your custom.css isn't the one you kept. It's on now: keep this look?": "Din custom.css er ikke den du beholdt. Den er på nå: vil du beholde dette utseendet?",
   "Without an answer it comes off in {s} s.": "Uten svar slås den av om {s} s.",

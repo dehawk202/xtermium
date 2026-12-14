@@ -304,6 +304,8 @@ struct Boot {
     labels: Vec<String>,
     /// The id of the workspace each of those tabs was opened in (none for one never recorded).
     tab_workspaces: Vec<String>,
+    tab_grouped: Vec<String>,
+    tab_groups: Vec<config::TabGroup>,
     /// Every workspace with its id and colour, the default one first.
     workspace_list: Vec<Place>,
     /// Workspaces besides the default one, and the one in use ("" the default).
@@ -338,6 +340,8 @@ fn boot(app: State<App>) -> Boot {
         tabs: tabs.tabs,
         labels: tabs.labels,
         tab_workspaces: tabs.workspaces,
+        tab_grouped: tabs.grouped,
+        tab_groups: tabs.groups,
         workspace_list,
         workspaces: app.workspaces(),
         workspace: config::workspace(),
@@ -733,8 +737,8 @@ fn regex_error(pattern: String) -> String {
 
 /// Remembers the open tabs, to reopen them next time.
 #[tauri::command]
-fn save_tabs(tabs: Vec<Session>, labels: Vec<String>, workspaces: Vec<String>) -> Res<()> {
-    config::Tabs::save(tabs, labels, workspaces).map_err(fail)
+fn save_tabs(tabs: Vec<Session>, labels: Vec<String>, workspaces: Vec<String>, grouped: Vec<String>, groups: Vec<config::TabGroup>) -> Res<()> {
+    config::Tabs { tabs, labels, workspaces, grouped, groups }.save().map_err(fail)
 }
 
 /// The UI tells us whether it is showing light or dark (for "Auto" colours).

@@ -661,7 +661,6 @@
   "No saved layouts yet. Put sessions in panes, then save them as one.": "Nie ma jeszcze zapisanych układów. Ułóż sesje w panelach, a potem zapisz je jako jeden układ.",
   "Save the panes as a layout…": "Zapisz panele jako układ…",
   "Save layout": "Zapisz układ",
-  "{n} sessions on screen, in this arrangement, with their panes, sizes and tab names. Opening the layout puts each back where it was.": "Sesje na ekranie: {n}, w tym rozmieszczeniu, z panelami, rozmiarami i nazwami kart. Otwarcie układu przywraca każdą na jej miejsce.",
   "e.g. Prod web tier": "np. Warstwa WWW produkcji",
   "Layout name": "Nazwa układu",
   "Bring back into a tab": "Przywróć do karty",

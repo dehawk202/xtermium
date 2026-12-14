@@ -661,7 +661,6 @@
   "No saved layouts yet. Put sessions in panes, then save them as one.": "Noch keine gespeicherten Layouts. Legen Sie Sitzungen in Bereiche und speichern Sie sie dann als Layout.",
   "Save the panes as a layout…": "Bereiche als Layout speichern…",
   "Save layout": "Layout speichern",
-  "{n} sessions on screen, in this arrangement, with their panes, sizes and tab names. Opening the layout puts each back where it was.": "{n} Sitzungen auf dem Bildschirm, in dieser Anordnung, mit ihren Bereichen, Größen und Tab-Namen. Beim Öffnen des Layouts kommt jede wieder an ihren Platz.",
   "e.g. Prod web tier": "z. B. Prod-Web-Tier",
   "Layout name": "Layout-Name",
   "Bring back into a tab": "In einen Tab zurückholen",
