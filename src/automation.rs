@@ -9,6 +9,8 @@
 //! certificate made once; plain HTTP is still taken from this computer (the command line, agent
 //! tabs), and refused from anywhere else.
 
+use crate::agent_guard::Caller;
+use crate::config::{Kind, Session, Store};
 use crate::rdp::{Input, Picture};
 use crate::{App, Tab};
 use serde_json::{Value, json};
@@ -29,10 +31,16 @@ fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> 
     json!({ "name": name, "description": description, "inputSchema": schema })
 }
 
-/// Tools that change nothing, here or on a host: assistants needn't ask before them.
-const READ_ONLY: &[&str] = &["sessions", "folders", "logins", "workspaces", "restore_points", "tabs", "layouts", "read", "wait_for", "web_read", "files", "snippets", "tunnels"];
+/// Tools that change nothing, here or on a host: assistants needn't ask before them, and a session
+/// that is read only still takes them. The others are in `agent_guard::ACTING`.
+pub(crate) const READ_ONLY: &[&str] = &["sessions", "folders", "logins", "workspaces", "restore_points", "tabs", "layouts", "read", "wait_for", "web_read", "files", "snippets", "tunnels"];
 /// Tools that remove something or end a session.
 const DESTRUCTIVE: &[&str] = &["session_delete", "snippet_delete", "tunnel_delete", "close"];
+
+/// Whether there is a tool of that name.
+pub(crate) fn known(tool: &str) -> bool {
+    READ_ONLY.contains(&tool) || crate::agent_guard::ACTING.contains(&tool)
+}
 
 /// The tools, as MCP's `tools/list` describes them. Every assistant session pays for this text
 /// before it does anything: say what a tool needs to be used right, once, and no more
@@ -330,6 +338,122 @@ fn merge(base: &mut Value, patch: &Value) {
     }
 }
 
+/// A saved session by "folder/name", else by name alone. AI agents' sessions don't exist for
+/// automation: an assistant can't drive another (or itself) through xtermium.
+pub(crate) fn find_session(store: &Store, want: &str) -> Result<usize, String> {
+    let agent = |s: &Session| matches!(s.kind, Kind::Agent { .. });
+    let full = |s: &Session| if s.folder.is_empty() { s.name.clone() } else { format!("{}/{}", s.folder, s.name) };
+    store
+        .sessions
+        .iter()
+        .position(|s| full(s) == want && !agent(s))
+        .or_else(|| store.sessions.iter().position(|s| s.name == want && !agent(s)))
+        .ok_or_else(|| format!("no session named {want}"))
+}
+
+/// A tab's id in a tool's arguments.
+pub(crate) fn tab_id(v: Option<&Value>) -> Result<u32, String> {
+    v.and_then(Value::as_u64).and_then(|t| u32::try_from(t).ok()).ok_or_else(|| "missing \"tab\"".to_string())
+}
+
+/// What `open` was asked for, and whether it's a saved session: else it's a local shell, a website
+/// or a typed address.
+pub(crate) fn asked_session(store: &Store, args: &Value) -> Result<(Session, bool), String> {
+    let text = |k: &str| args.get(k).and_then(Value::as_str);
+    if let Some(want) = text("session") {
+        return Ok((store.sessions[find_session(store, want)?].clone(), true));
+    }
+    let session = if let Some(program) = text("shell") {
+        let name = if program.trim().is_empty() { "Shell" } else { program };
+        let dir = text("dir").unwrap_or_default().trim();
+        if !dir.is_empty() && !std::path::Path::new(dir).is_dir() {
+            return Err(format!("no folder {dir}"));
+        }
+        Session::new(name, "", Kind::Shell { program: program.trim().into(), dir: dir.into() })
+    } else if let Some(url) = text("url") {
+        // A website tab without a saved session: it browses privately, nothing kept.
+        let u: tauri::Url = url.trim().parse().map_err(|_| format!("not a web address: {url}"))?;
+        if !matches!(u.scheme(), "http" | "https") {
+            return Err("give an http(s) address".into());
+        }
+        let kind = Kind::Browser { url: u.to_string(), credential: String::new(), profile: String::new() };
+        Session::new(u.host_str().unwrap_or("website"), "", kind)
+    } else {
+        let address = text("address").ok_or("give a session, a shell, a url or an address")?;
+        quick_connect(address).ok_or("not an address xtermium can connect to")?
+    };
+    Ok((session, false))
+}
+
+/// A session for an address as the palette takes them (ui/lib/actions.ts `quickConnect`, whose
+/// test has the same cases): "user@host:2222", "rdp://host", "vnc host:5901". Read here, not in
+/// the window, so the address whose rule is checked (agent_guard.rs) is the one that opens.
+fn quick_connect(q: &str) -> Option<Session> {
+    static SHAPE: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)^(?:(ssh|rdp|telnet|vnc)(?:\s+|://))?(?:([^@\s]+)@)?(\[[0-9a-f:.]+\]|[a-z0-9._-]+)(?::(\d{1,5}))?$").unwrap());
+    const PORTS: [(&str, u16); 4] = [("ssh", 22), ("rdp", 3389), ("telnet", 23), ("vnc", 5900)];
+    let m = SHAPE.captures(q.trim())?;
+    let part = |i: usize| m.get(i).map(|g| g.as_str());
+    let (user, host) = (part(2).unwrap_or_default(), part(3)?.trim_matches(['[', ']']).to_string());
+    let port: u16 = part(4).map_or(Some(0), |p| p.parse().ok())?;
+    if part(1).is_none() && user.is_empty() && port == 0 && !host.contains(['.', ':']) {
+        return None; // a word is a search
+    }
+    let proto = part(1).map(str::to_lowercase);
+    let proto = proto.as_deref().or_else(|| PORTS.iter().find(|(_, p)| *p == port).map(|(n, _)| *n)).unwrap_or("ssh");
+    let port = if port > 0 { port } else { PORTS.iter().find(|(n, _)| *n == proto)?.1 };
+    let label = format!("{}{host}:{port}", if user.is_empty() { String::new() } else { format!("{user}@") });
+    let kind = match proto {
+        "rdp" => Kind::Rdp { host, port, user: user.into(), quality: None, credential: String::new(), smb_login: None, no_shares: false },
+        "telnet" => Kind::Telnet { host, port },
+        "vnc" => Kind::Vnc { host, port, credential: String::new() },
+        _ => Kind::Ssh(crate::config::Ssh { target: crate::config::Endpoint { host, port, user: user.into(), ..Default::default() }, ..Default::default() }),
+    };
+    Some(Session::new(label, "", kind))
+}
+
+/// `session_save`'s arguments laid over the session they name: where that is (None: a new one) and
+/// what it becomes. Its id and its rule for assistants stay: the rule is the person's, and another
+/// session's id would carry that one's rule along.
+pub(crate) fn session_patched(store: &Store, args: &Value) -> Result<(Option<usize>, Session), String> {
+    let patch = args.get("session").filter(|v| v.is_object()).ok_or("missing \"session\" (an object)")?;
+    if patch.get("agent_rule").is_some() {
+        return Err("agent_rule is the person's to set, in xtermium's session editor: leave it out".into());
+    }
+    let name = patch.get("name").and_then(Value::as_str).ok_or("the session needs a \"name\"")?;
+    let folder = crate::clean::folder(patch.get("folder").and_then(Value::as_str).unwrap_or(""));
+    let at = store.sessions.iter().position(|s| s.name == name && s.folder == folder && !matches!(s.kind, Kind::Agent { .. }));
+    let mut v = match at {
+        Some(i) => serde_json::to_value(&store.sessions[i]).map_err(|e| e.to_string())?,
+        None => json!({}),
+    };
+    merge(&mut v, patch);
+    for (arg, field) in [("rename", "name"), ("move", "folder")] {
+        if let Some(t) = args.get(arg).and_then(Value::as_str) {
+            v[field] = json!(t);
+        }
+    }
+    v["id"] = json!(at.map_or("", |i| &store.sessions[i].id));
+    let session: Session = serde_json::from_value(v).map_err(|e| format!("not a session: {e}"))?;
+    if matches!(session.kind, Kind::Agent { .. }) {
+        return Err("AI agent sessions can't be made through automation".into());
+    }
+    Ok((at, session))
+}
+
+/// `tunnel_save`'s arguments laid over the tunnel they name, as `session_patched`.
+pub(crate) fn tunnel_patched(store: &Store, args: &Value) -> Result<(Option<usize>, crate::config::Tunnel), String> {
+    let patch = args.get("tunnel").filter(|v| v.is_object()).ok_or("missing \"tunnel\" (an object)")?;
+    let name = patch.get("name").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty()).ok_or("the tunnel needs a \"name\"")?;
+    let at = store.tunnels.iter().position(|t| t.name == name);
+    let mut v = match at {
+        Some(i) => serde_json::to_value(&store.tunnels[i]).map_err(|e| e.to_string())?,
+        None => json!({}),
+    };
+    merge(&mut v, patch);
+    Ok((at, serde_json::from_value(v).map_err(|e| format!("not a tunnel: {e}"))?))
+}
+
 /// A listed object without its empty fields (null, "", false, [], {}), nested ones included:
 /// they say nothing, and every one costs the assistant reading it.
 fn lean(mut v: Value) -> Value {
@@ -514,7 +638,7 @@ fn png(p: Picture, region: Option<[u32; 4]>, max_width: u32) -> Result<(Vec<u8>,
 }
 
 /// What every tool answers while xtermium is locked; the command line prints it.
-const LOCKED: &str = "xtermium is locked. Unlock it on this computer to use the MCP server and the command line.";
+pub(crate) const LOCKED: &str = "xtermium is locked. Unlock it on this computer to use the MCP server and the command line.";
 
 /// Tools wait while xtermium is locked (lock.rs), whoever calls them: an assistant, a script, the
 /// command line. The MCP handshake and the tool list still answer (`rpc`): they say nothing about
@@ -523,10 +647,36 @@ fn unlocked() -> Result<(), String> {
     if crate::lock::is_locked() { Err(LOCKED.into()) } else { Ok(()) }
 }
 
-/// Runs a tool. Results are JSON objects; a screenshot puts its PNG (base64) under `IMAGE`, which
-/// the MCP answer turns into image content. `run` with `tabs` runs in all of them at once (a
-/// fleet of hosts takes as long as the slowest, not their sum), each answered in `results`.
-pub async fn call(handle: &AppHandle, tool: &str, args: &Value) -> Result<Value, String> {
+/// Runs a tool for `caller`: every call, from an assistant, a script or the command line, comes
+/// through here. Not while locked; then the session's rule for assistants (agent_guard.rs), which
+/// may ask the person first; and however it ends, it's in the activity log (agent_log.rs).
+pub async fn call(handle: &AppHandle, caller: &Caller, tool: &str, args: &Value) -> Result<Value, String> {
+    let keep = handle.state::<App>().settings.lock().unwrap().agent_log;
+    let mut entry = crate::agent_log::Entry::new(keep, &caller.who, tool, args);
+    if let Err(e) = unlocked() {
+        entry.outcome("locked");
+        return Err(e);
+    }
+    let mut on = vec![];
+    let checked = crate::agent_guard::check(handle, caller, tool, args, &mut on).await;
+    entry.place(&on);
+    let for_tab = checked.map_err(|(outcome, why)| {
+        entry.outcome(outcome);
+        why
+    })?;
+    let result = run(handle, tool, args).await;
+    entry.outcome(if result.is_ok() { "done" } else { "failed" });
+    if let (Ok(v), true) = (&result, for_tab) {
+        crate::agent_guard::opened(handle, &on, v);
+    }
+    result
+}
+
+/// Runs a tool that `call` let through. Results are JSON objects; a screenshot puts its PNG
+/// (base64) under `IMAGE`, which the MCP answer turns into image content. `run` with `tabs` runs in
+/// all of them at once (a fleet of hosts takes as long as the slowest, not their sum), each
+/// answered in `results`.
+async fn run(handle: &AppHandle, tool: &str, args: &Value) -> Result<Value, String> {
     let Some(tabs) = args.get("tabs").and_then(Value::as_array).filter(|_| tool == "run") else {
         return one(handle, tool, args).await;
     };
@@ -557,22 +707,11 @@ async fn one(handle: &AppHandle, tool: &str, args: &Value) -> Result<Value, Stri
     let text = |k: &str| args.get(k).and_then(Value::as_str).ok_or_else(|| format!("missing \"{k}\""));
     let num = |k: &str| args.get(k).and_then(Value::as_i64);
     let need = |k: &str| num(k).ok_or_else(|| format!("missing \"{k}\""));
-    // AI agents' sessions and tabs don't exist for automation: an assistant can't drive another
-    // (or itself) through xtermium.
-    let agent = |s: &crate::Session| matches!(s.kind, crate::Kind::Agent { .. });
-    // A saved session by "folder/name", else by name alone.
-    let find = |store: &crate::config::Store, want: &str| -> Result<usize, String> {
-        let full = |s: &crate::Session| if s.folder.is_empty() { s.name.clone() } else { format!("{}/{}", s.folder, s.name) };
-        store
-            .sessions
-            .iter()
-            .position(|s| full(s) == want && !agent(s))
-            .or_else(|| store.sessions.iter().position(|s| s.name == want && !agent(s)))
-            .ok_or_else(|| format!("no session named {want}"))
-    };
+    // AI agents' sessions and tabs don't exist for automation (`find_session`).
+    let agent = |s: &Session| matches!(s.kind, Kind::Agent { .. });
     let agent_tab = |id: u32| matches!(app.tabs.lock().unwrap().get(&id), Some(Tab::Term(t)) if agent(&t.session));
     let tab = || {
-        let id = args.get("tab").and_then(Value::as_u64).map(|t| t as u32).ok_or_else(|| "missing \"tab\"".to_string())?;
+        let id = tab_id(args.get("tab"))?;
         if agent_tab(id) { Err(format!("no tab {id}")) } else { Ok(id) }
     };
     let lines = args.get("lines").and_then(Value::as_u64).unwrap_or(50).clamp(1, 10_000) as usize;
@@ -715,26 +854,10 @@ async fn one(handle: &AppHandle, tool: &str, args: &Value) -> Result<Value, Stri
                 Some(i) => patch["icon"] = json!(i),
                 None => drop(patch.as_object_mut().and_then(|o| o.remove("icon"))),
             }
-            let patch = &patch;
-            let name = patch.get("name").and_then(Value::as_str).ok_or("the session needs a \"name\"")?;
-            let folder = crate::clean::folder(patch.get("folder").and_then(Value::as_str).unwrap_or(""));
+            let mut args = args.clone();
+            args["session"] = patch;
             let mut store = app.store.lock().unwrap().clone();
-            let at = store.sessions.iter().position(|s| s.name == name && s.folder == folder && !agent(s));
-            let mut v = match at {
-                Some(i) => serde_json::to_value(&store.sessions[i]).map_err(|e| e.to_string())?,
-                None => json!({}),
-            };
-            merge(&mut v, patch);
-            if let Some(n) = args.get("rename").and_then(Value::as_str) {
-                v["name"] = json!(n);
-            }
-            if let Some(f) = args.get("move").and_then(Value::as_str) {
-                v["folder"] = json!(f);
-            }
-            let session: crate::Session = serde_json::from_value(v).map_err(|e| format!("not a session: {e}"))?;
-            if agent(&session) {
-                return Err("AI agent sessions can't be made through automation".into());
-            }
+            let (at, session) = session_patched(&store, &args)?;
             let (name, folder) = (session.name.clone(), crate::clean::folder(&session.folder));
             if at.is_none_or(|i| store.sessions[i].name != name || store.sessions[i].folder != folder)
                 && store.sessions.iter().any(|s| s.name == name && s.folder == folder)
@@ -751,6 +874,7 @@ async fn one(handle: &AppHandle, tool: &str, args: &Value) -> Result<Value, Stri
             let saved = store.sessions.iter().find(|s| s.name == name && s.folder == folder).map(|s| {
                 let mut v = serde_json::to_value(s).unwrap_or_default();
                 v["icon"] = json!(icon_shown(&s.icon));
+                v.as_object_mut().map(|o| o.remove("agent_rule"));
                 v
             });
             Ok(json!({ "saved": saved, "created": at.is_none() }))
@@ -758,7 +882,7 @@ async fn one(handle: &AppHandle, tool: &str, args: &Value) -> Result<Value, Stri
         "session_delete" => {
             let want = text("session")?;
             let mut store = app.store.lock().unwrap().clone();
-            let i = find(&store, want)?;
+            let i = find_session(&store, want)?;
             store.sessions.remove(i);
             store_changed(&app, handle, store)?;
             Ok(json!({ "deleted": want }))
@@ -784,7 +908,7 @@ async fn one(handle: &AppHandle, tool: &str, args: &Value) -> Result<Value, Stri
         "move_to_workspace" => {
             let list = |k: &str| -> Vec<&str> { args.get(k).and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect() };
             let store = app.store.lock().unwrap().clone();
-            let sessions = list("sessions").into_iter().map(|want| find(&store, want)).collect::<Result<Vec<_>, _>>()?;
+            let sessions = list("sessions").into_iter().map(|want| find_session(&store, want)).collect::<Result<Vec<_>, _>>()?;
             let folders: Vec<String> = list("folders").into_iter().map(crate::clean::folder).collect();
             if let Some(f) = folders.iter().find(|f| f.is_empty() || !store.sessions.iter().any(|s| s.folder == **f || s.folder.starts_with(&format!("{f}/"))) && !store.folders.iter().any(|d| d.path == **f)) {
                 return Err(format!("no folder named {f}"));
@@ -882,33 +1006,8 @@ async fn one(handle: &AppHandle, tool: &str, args: &Value) -> Result<Value, Stri
             Ok(json!({ "tabs": list.into_iter().map(|(_, v)| v).collect::<Vec<_>>() }))
         }
         "open" => {
-            let (session, address) = if let Ok(want) = text("session") {
-                let store = app.store.lock().unwrap();
-                let full = |s: &crate::Session| {
-                    if s.folder.is_empty() { s.name.clone() } else { format!("{}/{}", s.folder, s.name) }
-                };
-                let s = store.sessions.iter().find(|s| (full(s) == want || s.name == want) && !agent(s)).cloned();
-                (Some(s.ok_or_else(|| format!("no session named {want}"))?), None)
-            } else if let Ok(program) = text("shell") {
-                let name = if program.trim().is_empty() { "Shell" } else { program };
-                let dir = args.get("dir").and_then(Value::as_str).unwrap_or_default().trim().to_string();
-                if !dir.is_empty() && !std::path::Path::new(&dir).is_dir() {
-                    return Err(format!("no folder {dir}"));
-                }
-                (Some(crate::Session::new(name, "", crate::Kind::Shell { program: program.trim().into(), dir: dir.into() })), None)
-            } else if let Ok(url) = text("url") {
-                // A website tab without a saved session: it browses privately, nothing kept.
-                let u: tauri::Url = url.trim().parse().map_err(|_| format!("not a web address: {url}"))?;
-                if !matches!(u.scheme(), "http" | "https") {
-                    return Err("give an http(s) address".into());
-                }
-                let kind = crate::Kind::Browser { url: u.to_string(), credential: String::new(), profile: String::new() };
-                (Some(crate::Session::new(u.host_str().unwrap_or("website"), "", kind)), None)
-            } else {
-                (None, Some(text("address").map_err(|_| "give a session, a shell, a url or an address".to_string())?))
-            };
-            match asked(&app, handle, "automation-open", json!({ "session": session, "address": address })).await? {
-                0 if address.is_some() => Err("not an address xtermium can connect to".into()),
+            let session = asked_session(&app.store.lock().unwrap(), args)?.0;
+            match asked(&app, handle, "automation-open", json!({ "session": session })).await? {
                 0 => Err("that session opens outside xtermium (Settings > Websites)".into()),
                 id => Ok(json!({ "tab": id })),
             }
@@ -1216,16 +1315,8 @@ async fn one(handle: &AppHandle, tool: &str, args: &Value) -> Result<Value, Stri
             Ok(json!({ "deleted": name }))
         }
         "tunnel_save" => {
-            let patch = args.get("tunnel").filter(|v| v.is_object()).ok_or("missing \"tunnel\" (an object)")?;
-            let name = patch.get("name").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty()).ok_or("the tunnel needs a \"name\"")?;
             let mut store = app.store.lock().unwrap().clone();
-            let at = store.tunnels.iter().position(|t| t.name == name);
-            let mut v = match at {
-                Some(i) => serde_json::to_value(&store.tunnels[i]).map_err(|e| e.to_string())?,
-                None => json!({}),
-            };
-            merge(&mut v, patch);
-            let tunnel: crate::config::Tunnel = serde_json::from_value(v).map_err(|e| format!("not a tunnel: {e}"))?;
+            let (at, tunnel) = tunnel_patched(&store, args)?;
             let saved = json!(tunnel);
             match at {
                 Some(i) => store.tunnels[i] = tunnel,
@@ -1322,7 +1413,10 @@ fn with_own_server(tool: &str, mut argv: Vec<String>) -> (Vec<String>, Vec<(Stri
         // Per-run overrides, which hold because the session runs without Codex's shared daemon
         // (`Kind::agent_argv` adds --no-daemon): the person's other Codex sessions never see them.
         "codex" => {
-            let server = ["-c".to_string(), format!("mcp_servers.xtermium.url={}", json!(url)), "-c".into(), r#"mcp_servers.xtermium.bearer_token_env_var="XTERMIUM_TOKEN""#.into()];
+            let mut server = vec!["-c".to_string(), format!("mcp_servers.xtermium.url={}", json!(url)), "-c".into(), r#"mcp_servers.xtermium.bearer_token_env_var="XTERMIUM_TOKEN""#.into()];
+            // Codex gives a tool a minute; the person may take two to answer (agent_guard.rs), and
+            // `run` may wait ten for its output.
+            server.extend(["-c".into(), "mcp_servers.xtermium.tool_timeout_sec=780".into()]);
             argv.splice(1..1, server).for_each(drop);
         }
         _ => {}
@@ -1394,12 +1488,77 @@ async fn converse(stream: impl AsyncRead + AsyncWrite + Unpin, handle: &AppHandl
     let (r, mut w) = tokio::io::split(stream);
     let mut r = BufReader::new(r);
     while let Ok(Some(req)) = tokio::time::timeout(IDLE, read_request(&mut r)).await {
-        let (status, body) = respond(handle, &req, token, port, network).await;
-        let head = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n", body.len());
+        // While a tool runs, a caller that hangs up is noticed: a question still waiting for the
+        // person's answer goes away with it. What already runs goes on to its end.
+        let (tell, hung_up) = tokio::sync::watch::channel(false);
+        let (status, body) = {
+            let work = respond(handle, &req, hung_up, token, port, network);
+            tokio::pin!(work);
+            tokio::select! {
+                answer = &mut work => answer,
+                _ = hangs_up(&mut r) => {
+                    let _ = tell.send(true);
+                    work.await
+                }
+            }
+        };
+        // Clients of the protocol's older revisions say who they are once, as they start, and send
+        // this back with every request after it.
+        let session = started(&req).map(|who| format!("Mcp-Session-Id: {}\r\n", session_id(&who))).unwrap_or_default();
+        let head = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{session}Content-Length: {}\r\n\r\n", body.len());
         if w.write_all(head.as_bytes()).await.is_err() || w.write_all(body.as_bytes()).await.is_err() || w.flush().await.is_err() || req.close {
             return;
         }
     }
+}
+
+/// Resolves once the other end has closed the connection. A client that sends its next request
+/// early is still there.
+async fn hangs_up(r: &mut (impl AsyncBufReadExt + Unpin)) {
+    if r.fill_buf().await.is_ok_and(|b| !b.is_empty()) {
+        std::future::pending::<()>().await;
+    }
+}
+
+// ---- who is calling: what the question and the activity log call it ----
+// It's the caller's own word, so a label and nothing more: no rule depends on it.
+
+/// What the command line goes by; the UI translates both.
+pub(crate) const COMMAND_LINE: &str = "Command line";
+const UNKNOWN: &str = "Unknown assistant";
+
+/// A client's `clientInfo`, as a short line of plain text: "claude-code 2.1.0".
+fn client_name(info: &Value) -> Option<String> {
+    let part = |k: &str| info.get(k).and_then(Value::as_str).map(short_name).filter(|s| !s.is_empty());
+    Some(short_name(&[part("name")?, part("version").unwrap_or_default()].join(" ")))
+}
+
+fn short_name(s: &str) -> String {
+    crate::agent_guard::visible(&crate::clean::text(s), false).chars().take(60).collect::<String>().trim().to_string()
+}
+
+/// The name in an `initialize` request, whose answer carries a `session_id` for it.
+fn started(req: &Request) -> Option<String> {
+    let msg: Value = serde_json::from_slice(&req.body).ok()?;
+    (msg["method"] == "initialize").then(|| client_name(&msg["params"]["clientInfo"]))?
+}
+
+/// A session id that carries the caller's name, so the server has nothing to remember, and a client
+/// that outlives a restart of xtermium keeps its name.
+pub(crate) fn session_id(who: &str) -> String {
+    use base64::Engine;
+    format!("{}.{}", crate::vault::hex(&crate::vault::random::<16>()), base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(who))
+}
+
+/// Who sends a request: what it says of itself with every one (`_meta`, the protocol since
+/// 2026-07-28), or said when it started (`session_id`).
+fn caller_name(session: Option<&String>, params: &Value) -> String {
+    use base64::Engine;
+    let kept = || {
+        let name = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(session?.split_once('.')?.1).ok()?;
+        Some(short_name(&String::from_utf8(name).ok()?)).filter(|n| !n.is_empty())
+    };
+    client_name(&params["_meta"]["io.modelcontextprotocol/clientInfo"]).or_else(kept).unwrap_or_else(|| UNKNOWN.into())
 }
 
 /// HTTPS with the certificate below.
@@ -1505,7 +1664,7 @@ pub(crate) async fn read_request(r: &mut (impl AsyncBufReadExt + Unpin)) -> Opti
     Some(Request { method, path, headers, body, close })
 }
 
-async fn respond(handle: &AppHandle, req: &Request, token: &str, port: u16, network: bool) -> (&'static str, String) {
+async fn respond(handle: &AppHandle, req: &Request, hung_up: tokio::sync::watch::Receiver<bool>, token: &str, port: u16, network: bool) -> (&'static str, String) {
     let error = |status, msg: &str| (status, json!({ "error": msg }).to_string());
     if !network && !local_host(req.headers.get("host").map(String::as_str), port) {
         return error("403 Forbidden", "wrong Host");
@@ -1530,14 +1689,15 @@ async fn respond(handle: &AppHandle, req: &Request, token: &str, port: u16, netw
     let Ok(msg) = serde_json::from_slice::<Value>(&req.body) else {
         return ("400 Bad Request", rpc_error(Value::Null, -32700, "parse error").to_string());
     };
-    match rpc(handle, &msg).await {
+    let caller = Caller { who: caller_name(req.headers.get("mcp-session-id"), &msg["params"]), hung_up };
+    match rpc(handle, &caller, &msg).await {
         Some(reply) => ("200 OK", reply.to_string()),
         None => ("202 Accepted", String::new()),
     }
 }
 
 /// One JSON-RPC message; None for notifications (nothing to answer).
-async fn rpc(handle: &AppHandle, msg: &Value) -> Option<Value> {
+async fn rpc(handle: &AppHandle, caller: &Caller, msg: &Value) -> Option<Value> {
     let id = msg.get("id")?.clone();
     let params = msg.get("params").cloned().unwrap_or(Value::Null);
     let result = match msg.get("method").and_then(Value::as_str).unwrap_or("") {
@@ -1545,14 +1705,14 @@ async fn rpc(handle: &AppHandle, msg: &Value) -> Option<Value> {
             "protocolVersion": params.get("protocolVersion").cloned().unwrap_or(json!("2025-06-18")),
             "capabilities": { "tools": {} },
             "serverInfo": { "name": "xtermium", "version": env!("CARGO_PKG_VERSION") },
-            "instructions": "Drive xtermium. A `tab` is an id from `open` or `tabs`. Terminals: open a session, a local shell of your own or an address; run commands (with `until` to wait for their end; `tabs` for several hosts at once) and read the output; send keys like ctrl+c; close tabs when done. Ask for what you need only: `lines`, `grep`, and read's `from`. Remote desktops (RDP, VNC, BMC consoles): take a screenshot, then click, drag, scroll, type and press keys at desktop pixel positions (picture position / the screenshot's scale), and screenshot again to check. Websites: web_read, then web_click and web_fill by `ref`. Also files over SFTP, snippets and SSH tunnels.",
+            "instructions": "Drive xtermium. A `tab` is an id from `open` or `tabs`. Terminals: open a session, a local shell of your own or an address; run commands (with `until` to wait for their end; `tabs` for several hosts at once) and read the output; send keys like ctrl+c; close tabs when done. Ask for what you need only: `lines`, `grep`, and read's `from`. Remote desktops (RDP, VNC, BMC consoles): take a screenshot, then click, drag, scroll, type and press keys at desktop pixel positions (picture position / the screenshot's scale), and screenshot again to check. Websites: web_read, then web_click and web_fill by `ref`. Also files over SFTP, snippets and SSH tunnels. Some hosts are read only for you, or the person is asked first (up to 2 minutes): their no is final.",
         }),
         "ping" => json!({}),
         "tools/list" => json!({ "tools": tools() }),
         "tools/call" => {
             let name = params.get("name").and_then(Value::as_str).unwrap_or("");
             let args = params.get("arguments").cloned().unwrap_or(json!({}));
-            match call(handle, name, &args).await {
+            match call(handle, caller, name, &args).await {
                 Ok(mut v) => {
                     // A screenshot: the picture goes as image content, beside the text.
                     let image = v.as_object_mut().and_then(|o| o.remove(IMAGE));
@@ -1766,6 +1926,7 @@ mod tests {
     #[test]
     fn locked_xtermium_refuses_tools() {
         use crate::lock::{Change, Proof};
+        let _one = crate::lock::TESTING.lock().unwrap();
         crate::config::set_key([7; 32]); // the tests' key (ssh.rs `test_home`): the lock saves its settings
         let password = || "correct horse".to_string();
         crate::lock::set(Change::Password { secret: password() }, 0).unwrap();
@@ -1776,6 +1937,61 @@ mod tests {
         crate::lock::unlock(Proof::Password { secret: password() }, 0).unwrap();
         assert_eq!(unlocked(), Ok(()));
         crate::lock::set(Change::Password { secret: String::new() }, 0).unwrap();
+    }
+
+    /// Typed addresses read as the palette reads them (ui/lib/actions.test.ts has the same cases).
+    #[test]
+    fn addresses() {
+        let at = |q: &str| {
+            quick_connect(q).map(|s| match s.kind {
+                Kind::Ssh(s) => format!("ssh {}", s.target.label()),
+                Kind::Rdp { host, port, user, .. } => format!("rdp {user}@{host}:{port}"),
+                Kind::Telnet { host, port } => format!("telnet {host}:{port}"),
+                Kind::Vnc { host, port, .. } => format!("vnc {host}:{port}"),
+                _ => unreachable!(),
+            })
+        };
+        assert_eq!(at("me@192.0.2.15:2222").as_deref(), Some("ssh me@192.0.2.15:2222"));
+        assert_eq!(at("rdp CORP\\admin@dc1.corp").as_deref(), Some("rdp CORP\\admin@dc1.corp:3389"));
+        assert_eq!(at("192.0.2.19:3389").as_deref(), Some("rdp @192.0.2.19:3389"));
+        assert_eq!(at("ssh://[::1]:22").as_deref(), Some("ssh ::1:22"));
+        assert_eq!(at("telnet switch1").as_deref(), Some("telnet switch1:23"));
+        assert_eq!(at("192.0.2.11:23").as_deref(), Some("telnet 192.0.2.11:23"));
+        assert_eq!(at("vnc://kiosk:5901").as_deref(), Some("vnc kiosk:5901"));
+        assert_eq!(at("192.0.2.17:5900").as_deref(), Some("vnc 192.0.2.17:5900"));
+        assert!(at("prod").is_none() && at("open settings").is_none() && at("host:99999").is_none());
+    }
+
+    /// Who is calling: told with every request, or once at the start and carried by the session id;
+    /// never more than a short line of plain text.
+    #[test]
+    fn callers_have_names() {
+        let req = |body: Value| Request { method: "POST".into(), path: "/mcp".into(), headers: HashMap::new(), body: body.to_string().into_bytes(), close: false };
+        let who = started(&req(json!({ "method": "initialize", "params": { "clientInfo": { "name": "claude-code", "version": "2.1.0" } } }))).unwrap();
+        assert_eq!(who, "claude-code 2.1.0");
+        assert_eq!(caller_name(Some(&session_id(&who)), &json!({})), who);
+        assert_eq!(caller_name(None, &json!({ "_meta": { "io.modelcontextprotocol/clientInfo": { "name": "codex" } } })), "codex");
+        assert_eq!(caller_name(Some(&session_id(COMMAND_LINE)), &Value::Null), COMMAND_LINE);
+        for nameless in [None, Some("".to_string()), Some("x.!!".into()), Some(session_id("")), Some("another-server-s-id".into())] {
+            assert_eq!(caller_name(nameless.as_ref(), &json!({})), UNKNOWN);
+        }
+        assert!(started(&req(json!({ "method": "tools/call", "params": { "clientInfo": { "name": "x" } } }))).is_none());
+        let odd = client_name(&json!({ "name": format!("ok\u{202e}\n{}", "x".repeat(500)) })).unwrap();
+        assert!(odd.starts_with("ok\\u{202e}x") && odd.chars().count() == 60, "{odd}");
+    }
+
+    /// Hanging up while a tool runs is noticed; sending the next request early isn't hanging up.
+    #[tokio::test]
+    async fn notices_a_caller_gone() {
+        let wait = Duration::from_millis(50);
+        let (client, server) = tokio::io::duplex(64);
+        let mut r = BufReader::new(server);
+        assert!(tokio::time::timeout(wait, hangs_up(&mut r)).await.is_err());
+        drop(client);
+        assert!(tokio::time::timeout(wait, hangs_up(&mut r)).await.is_ok());
+        let (mut client, server) = tokio::io::duplex(64);
+        client.write_all(b"POST").await.unwrap();
+        assert!(tokio::time::timeout(wait, hangs_up(&mut BufReader::new(server))).await.is_err());
     }
 
     #[test]

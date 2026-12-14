@@ -390,6 +390,11 @@ impl Settings {
             self.automation_port = d.automation_port;
         }
         self.automation_token.retain(|c| c.is_ascii_hexdigit());
+        // "Default" means this setting, so here it says nothing: the strictest, as any value that
+        // isn't a rule (config.rs `AgentRule`).
+        if self.agent_rule == crate::config::AgentRule::Default {
+            self.agent_rule = crate::config::AgentRule::Read;
+        }
         self.sync_token = host(&self.sync_token);
         self.sync_email = host(&self.sync_email);
         self.sidebar_width = self.sidebar_width.clamp(180, 640);

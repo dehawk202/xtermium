@@ -168,7 +168,7 @@
       const k = session.kind;
       const credential = k.type === "browser" || k.type === "kvm" ? k.credential : undefined;
       const profile = k.type === "browser" ? (k.profile ?? null) : null;
-      id = await invoke<number>("web_open", { url: home, name: session.name, credential, vendor: kvm?.vendor ?? null, profile });
+      id = await invoke<number>("web_open", { url: home, credential, vendor: kvm?.vendor ?? null, profile, session: $state.snapshot(session) });
     } catch (e) {
       error = String(e);
       return;

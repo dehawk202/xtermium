@@ -5,7 +5,7 @@
 //! Websites can't call xtermium's commands: Tauri refuses IPC from remote origins unless a
 //! capability names them, and none does (capabilities/default.json).
 
-use crate::config::Kind;
+use crate::config::{Kind, Session};
 use crate::rdp::{Input, Picture};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -63,12 +63,29 @@ fn address(url: &str) -> Res<Url> {
     if matches!(u.scheme(), "http" | "https") { Ok(u) } else { Err("Use an http(s) address.".into()) }
 }
 
+/// xtermium's own pages, by the schemes Tauri serves them under, and on Windows by the host names
+/// it gives those.
+fn own_page(url: &Url) -> bool {
+    let own = |s: &str| matches!(s, "tauri" | "ipc" | "asset");
+    own(url.scheme()) || url.host_str().and_then(|h| h.trim_end_matches('.').strip_suffix(".localhost")).is_some_and(own)
+}
+
+/// What a website or BMC console tab was opened with, and for a website the page it shows now.
+pub fn opened_as(handle: &AppHandle, id: u32) -> Option<(Session, Option<Kind>)> {
+    let (session, kvm) = OPEN.lock().unwrap().get(&id).map(|o| (o.session.clone(), o.kvm))?;
+    let url = handle.get_webview(&label(id)).and_then(|w| w.url().ok()).filter(|u| !kvm && matches!(u.scheme(), "http" | "https"));
+    let credential = if let Kind::Browser { credential, .. } = &session.kind { credential.clone() } else { String::new() };
+    Some((session, url.map(|u| Kind::Browser { url: u.to_string(), credential, profile: String::new() })))
+}
+
 /// Website tabs' SSH gateways (a shared login's), by tab id: closing the tab closes its gateway.
 static GATEWAYS: Mutex<BTreeMap<u32, crate::ssh::Forward>> = Mutex::new(BTreeMap::new());
 
 /// Open website tabs by id, for automation and broadcast: the session's name, whether it's a BMC
 /// console, and the page's title; and the browser profile it uses (`site` / `temp`).
 struct Opened {
+    /// The session the tab was opened with: the rule for assistants goes by it (agent_guard.rs).
+    session: Session,
     name: String,
     kvm: bool,
     title: String,
@@ -97,10 +114,10 @@ pub async fn web_open(
     app: tauri::State<'_, crate::App>,
     window: Window,
     mut url: String,
-    name: Option<String>,
     credential: Option<String>,
     vendor: Option<String>,
     profile: Option<String>,
+    session: Session,
 ) -> Res<u32> {
     // A console starts at its vendor's page (kvm.rs `home`); `url` is the BMC's address.
     if let Some(v) = &vendor {
@@ -157,6 +174,9 @@ pub async fn web_open(
                 let _ = h2.emit_to("main", "web-page", page(&url, Some(title), false));
             }
         })
+        // xtermium's own page has the interface's command rights, and a script an assistant runs
+        // there (`web_eval`) would have them too: to change its own rules, say. No website is there.
+        .on_navigation(|url| !own_page(url))
         // Pop-ups and links that open a new window open as a new website tab (App.svelte); a
         // console's (the BMC opens the console itself in one) open in its own tab instead.
         .on_new_window(move |url, _| {
@@ -249,7 +269,7 @@ pub async fn web_open(
     #[cfg(target_os = "linux")]
     let _ = view.with_webview(|w| overlay(&w.inner()));
     let profile = if shared { profile } else { String::new() };
-    OPEN.lock().unwrap().insert(id, Opened { name: name.unwrap_or_default(), kvm, title: String::new(), profile, proxied, temp, loading: true, shown: false });
+    OPEN.lock().unwrap().insert(id, Opened { name: session.name.clone(), session, kvm, title: String::new(), profile, proxied, temp, loading: true, shown: false });
     // Clicks in the page never reach xtermium's own page, so the view says when it gets the
     // keyboard: its pane becomes the focused one (Web.svelte). And xtermium's shortcuts, which
     // the page would otherwise take (Alt+arrows: back and forward), go to xtermium.

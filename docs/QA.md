@@ -146,6 +146,14 @@ The macOS build is signed and notarized (since v0.10.0), but nobody has run thes
 - `focus` and `reconnect` on RDP, VNC, website and BMC console tabs (checked on local shell
   tabs).
 - `run` with `tabs` over real SSH hosts (checked on two local shells).
+- The rules for assistants (Settings › MCP, a session's AI assistants): checked with a script and the
+  command line on SSH, website and shell tabs on Windows. Not yet on RDP, VNC and BMC console tabs,
+  through an SSH gateway, or on macOS and Linux.
+- Real assistants waiting for an answer: whether Claude Code, Codex, Gemini CLI, Copilot CLI, opencode
+  and VS Code each wait the full 2 minutes, and show their name in the question and in the activity
+  record (it comes from the session id they send back).
+- The question while xtermium isn't in front: the taskbar or Dock asking for attention, and the
+  desktop notification (Settings › General).
 - An assistant reading the answers' new shape (compact JSON, then the terminal's text) and the
   tools' read-only and destructive marks: checked with a script, not yet with Claude Code, Codex
   or another client.
