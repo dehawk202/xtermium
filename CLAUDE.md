@@ -24,7 +24,7 @@ wiki, https://github.com/xtermium/xtermium/wiki. This file is how it's built and
   loses the keyboard and lock-key states as `sync`. The picture comes over the graphics pipeline
   (egfx), held to two frames in flight until the view acks `rdp_drawn`; H.264 is decoded by the
   system (`rdp/src/h264.rs`: Media Foundation, VideoToolbox, the distribution's libopenh264) and
-  RemoteFX tiles on several threads (`rdp/patches/ironrdp-graphics`); the clipboard is
+  RemoteFX tiles on every core (`rdp/patches/ironrdp-graphics`); the clipboard is
   `rdp/src/clip.rs` (files from the desktop via `rdp/src/ole.rs`, Windows). While a view has the
   keyboard, rdp.rs `grab` takes Win+…, Alt+Tab and Ctrl+Esc for it: on Linux by GDK's keyboard
   grab, on macOS by turning the system's shortcuts off, on Windows by a low-level hook, which

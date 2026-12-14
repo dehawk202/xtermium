@@ -1693,28 +1693,15 @@ fn first_pass(
 /// Changed by xtermium (2026-12-14) from ironrdp-graphics 0.11.2: `FirstPass`, `first_pass`,
 /// `par_map` and their use in `decode_bitmap` and `decode_tile_block`.
 ///
-/// `f` over `items`, in order, on up to 8 threads once there are enough items to be worth it
-/// (a thread costs about as much to start as a tile takes to decode).
-fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
-    const MIN_PER_THREAD: usize = 8;
-    let threads = std::thread::available_parallelism()
-        .map_or(1, |n| n.get())
-        .min(8)
-        .min(items.len() / MIN_PER_THREAD);
-    if threads < 2 {
+/// `f` over `items`, in order, on every core of the machine (rayon's pool, one thread per core,
+/// kept between frames: starting threads for each frame cost more than the cores past 8 gave).
+/// A few tiles, a blinking cursor's, stay on this thread.
+fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync + Send) -> Vec<R> {
+    use rayon::prelude::*;
+    if items.len() < 8 {
         return items.iter().map(f).collect();
     }
-    let f = &f;
-    std::thread::scope(|scope| {
-        let parts: Vec<_> = items
-            .chunks(items.len().div_ceil(threads))
-            .map(|part| scope.spawn(move || part.iter().map(f).collect::<Vec<_>>()))
-            .collect();
-        parts
-            .into_iter()
-            .flat_map(|part| part.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
-            .collect()
-    })
+    items.par_iter().with_min_len(4).map(f).collect()
 }
 
 #[expect(
