@@ -252,6 +252,7 @@ impl RdpTab {
         size: [u16; 2],
         quality: u8,
         sound: u8,
+        threads: u16,
         password: Option<String>,
         gateway: Option<config::Endpoint>,
     ) -> Self {
@@ -330,6 +331,8 @@ impl RdpTab {
             let mut cmd = Command::new(helper_path());
             #[cfg(windows)]
             crate::term::no_window(&mut cmd);
+            // The size of the helper's thread pool (rayon reads it itself); 0 is one per core.
+            cmd.env("RAYON_NUM_THREADS", threads.to_string());
             let mut c = match cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn() {
                 Ok(c) => c,
                 Err(e) => return status(&format!("cannot start xtermium-rdp helper: {e}"), true),

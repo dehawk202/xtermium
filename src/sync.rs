@@ -1003,6 +1003,7 @@ private = \"-----BEGIN OPENSSH PRIVATE KEY-----\"
     fn the_cloud_copy_of_the_settings_has_nothing_of_this_device() {
         let mut mine = Settings {
             font_size: 17.0,
+            rdp_threads: 77,
             sync_token: "tok-secret".into(),
             sync_email: "me@example.com".into(),
             automation: true,
@@ -1018,7 +1019,7 @@ private = \"-----BEGIN OPENSSH PRIVATE KEY-----\"
             assert!(!text.contains(private), "{private} went into the cloud copy");
         }
         let theirs: Settings = toml::from_str(&text).unwrap();
-        assert!(theirs.font_size == 17.0 && !theirs.automation && !theirs.sync_logins && theirs.background.stamp == 0);
+        assert!(theirs.font_size == 17.0 && theirs.rdp_threads == 0 && !theirs.automation && !theirs.sync_logins && theirs.background.stamp == 0);
 
         // Applied on another device: its own fields stay, and the copy it makes is the one it got.
         let mut other = Settings::default();
