@@ -27,7 +27,7 @@
   // svelte-ignore state_referenced_locally
   let s = $state(structuredClone($state.snapshot(session)));
   /** Closing with changes asks first: a stray Escape mustn't lose a half-typed session. */
-  const start = JSON.stringify($state.snapshot(s));
+  let start = JSON.stringify($state.snapshot(s));
   let discarding = $state(false);
   const close = () => (JSON.stringify($state.snapshot(s)) === start ? onclose() : (discarding = true));
   let ports = $state<string[]>([]);
@@ -40,15 +40,29 @@
   /** The MCP servers and skills the agent's tool would load in its folder (src/agent_mcp.rs); null while looking. */
   let servers = $state<string[] | null>(null);
   let skills = $state<string[] | null>(null);
+  /** The ones that came since the session was last saved, in their list until ticked or saved. */
+  let fresh = $state<string[]>([]);
+  /** Takes what the tool has: what the session didn't know of is off and marked new. That isn't an
+   *  edit of the person's, so closing doesn't ask about it. */
+  function found(list: string[], known: string[] | undefined, off: string[]) {
+    const clean = JSON.stringify($state.snapshot(s)) === start;
+    for (const n of known ? list.filter((n) => n !== "xtermium" && !known.includes(n) && !off.includes(n)) : []) {
+      off.push(n);
+      fresh.push(n);
+    }
+    if (clean) start = JSON.stringify($state.snapshot(s));
+    return list;
+  }
   $effect(() => {
     const k = s.kind;
     if (k.type !== "agent") return;
     const [tool, dir] = [k.tool, here(k.dir)];
     servers = skills = null;
+    fresh = [];
     // the folder is typed a letter at a time: look once it rests
     const t = setTimeout(() => {
-      if (MCP_TOOLS.includes(tool)) invoke<string[]>("agent_mcp_servers", { tool, dir }).then((l) => (servers = l), () => (servers = []));
-      if (SKILL_TOOLS.includes(tool)) invoke<string[]>("agent_skills", { tool, dir }).then((l) => (skills = l), () => (skills = []));
+      if (MCP_TOOLS.includes(tool)) invoke<string[]>("agent_mcp_servers", { tool, dir }).then((l) => (servers = found(l, k.mcp_known, k.mcp_off)), () => (servers = []));
+      if (SKILL_TOOLS.includes(tool)) invoke<string[]>("agent_skills", { tool, dir }).then((l) => (skills = found(l, k.skills_known, k.skills_off)), () => (skills = []));
     }, 250);
     return () => clearTimeout(t);
   });
@@ -120,6 +134,12 @@
   function save(connect = false) {
     const v = $state.snapshot(s);
     v.name = v.name.trim() || fallback;
+    // What there was to choose from is settled; another folder's, or computer's, stays known too.
+    if (v.kind.type === "agent") {
+      const add = (known: string[] | undefined, found: string[] | null) => (found ? [...new Set([...(known ?? []), ...found])] : known);
+      v.kind.mcp_known = add(v.kind.mcp_known, servers);
+      v.kind.skills_known = add(v.kind.skills_known, skills);
+    }
     // a new session goes on the end
     const at = index ?? app.store.session.length;
     app.store.session[at] = v;
@@ -137,9 +157,11 @@
 <!-- An agent's MCP servers or skills, ticked on: unticked ones stay off in this session. Shut
      until opened, as every section below the main fields, so the dialog stays short. -->
 {#snippet toggles(title: string, found: string[] | null, off: string[], note: string, tip: (n: string) => string = (n) => n)}
-  {@const all = [...new Set([...(found ?? []), ...off])]}
+  <!-- the new ones lead the list, which scrolls -->
+  {@const all = [...new Set([...fresh.filter((n) => found?.includes(n)), ...(found ?? []), ...off])]}
   <details>
-    <summary>{title} <span class="count">{found === null ? _("Looking…") : _("{on} of {all} on", { on: all.length - off.length, all: all.length })}</span></summary>
+    <summary>{title} <span class="count">{found === null ? _("Looking…") : _("{on} of {all} on", { on: all.length - off.length, all: all.length })}</span>{#if fresh.some((n) => all.includes(n))}&nbsp;<span class="tag">{_("{n} new", { n: fresh.filter((n) => all.includes(n)).length })}</span>{/if}</summary>
+    {#if fresh.some((n) => all.includes(n))}<p class="weak">{_("New ones stay off until you tick them.")}</p>{/if}
     <div class="toggles">
       <!-- Dozens of servers, plugins' among them: one click for the lot, then tick the few wanted. -->
       <div class="all">
@@ -149,7 +171,7 @@
       <div class="list">
         {#each all as n (n)}
           <label class="check" title={tip(n)}>
-            <input type="checkbox" checked={!off.includes(n)} onchange={(e) => serverOn(off, n, e.currentTarget.checked)} /><span class="name">{n}</span>
+            <input type="checkbox" checked={!off.includes(n)} onchange={(e) => serverOn(off, n, e.currentTarget.checked)} /><span class="name">{n}</span>{#if fresh.includes(n)}<span class="tag">{_("new")}</span>{/if}
           </label>
         {/each}
       </div>

@@ -848,9 +848,15 @@ impl Tab {
             Kind::Shell { program, dir } => {
                 std::thread::spawn(move || done(run_pty(program.here(), dir.here(), &style_term, rx, feed)));
             }
-            Kind::Agent { tool, args, dir, mode, effort, model, mcp_off, skills_off, env, resume, prompt } => {
-                let (argv, env) = crate::automation::agent_launch(&tool, Kind::agent_argv(&tool, &args, &mode, &effort, &model, &resume), &mcp_off, &skills_off, dir.here(), &env, &prompt);
-                std::thread::spawn(move || done(run_argv(argv, env, dir.here(), &style_term, rx, feed)));
+            Kind::Agent { tool, args, dir, mode, effort, model, mut mcp_off, mut skills_off, mcp_known, skills_known, env, resume, prompt } => {
+                std::thread::spawn(move || {
+                    // On this thread: Codex takes a few seconds to say what it has.
+                    let (servers, skills) = crate::agent_mcp::unseen(&tool, dir.here(), mcp_known.as_deref(), skills_known.as_deref());
+                    mcp_off.extend(servers);
+                    skills_off.extend(skills);
+                    let (argv, env) = crate::automation::agent_launch(&tool, Kind::agent_argv(&tool, &args, &mode, &effort, &model, &resume), &mcp_off, &skills_off, dir.here(), &env, &prompt);
+                    done(run_argv(argv, env, dir.here(), &style_term, rx, feed))
+                });
             }
             Kind::Serial { port, baud } => {
                 std::thread::spawn(move || done(run_serial(&port, baud, rx, feed)));

@@ -1,5 +1,5 @@
 // Tooltips: every element's `title`, drawn in the app's own panel (app.css `.tooltip`) once the
-// pointer has rested on it for two and a half seconds, each one anew: they are for someone who
+// pointer has rested on it for a second and a half, each one anew: they are for someone who
 // stops to wonder, and stay out of the way of someone who knows where they are going. A title
 // ending in a shortcut, as `tip()` writes them ("Snippets (Ctrl+Shift+S)"), shows it in key caps.
 // The title is taken off the element while the pointer is on it, so the system's own tooltip
@@ -7,7 +7,7 @@
 // native views laid over the window, and would cover ours.
 
 /** How long the pointer rests on an element before its tooltip shows. */
-const DELAY = 2500;
+const DELAY = 1500;
 /** The shortcut at the end of a title: "(Ctrl+Shift+S)", "(⇧⌘S)" (macOS), "(F6)", "(Esc)". */
 const KEYS = / \(((?:(?:Ctrl|Alt|Shift|Meta)\+)+\S+|[⌃⌥⇧⌘]+\S+|F\d{1,2}|Esc)\)$/;
 

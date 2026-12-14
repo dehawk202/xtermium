@@ -1,11 +1,12 @@
 <script lang="ts">
   // Command palette: actions, saved sessions, open tabs and tunnels, fuzzy-searched. An address
   // ("me@host:2222", "rdp 192.0.2.19") offers to connect to it directly. One of the filters above
-  // the list (Sessions, Snippets, Hosts) narrows the search to its own items.
-  import { untrack } from "svelte";
+  // the list (Sessions, Snippets, Tunnels…) narrows the search to its own items. A tunnel's and a
+  // snippet's row has buttons of its own at its end: start or stop, and edit.
+  import { onDestroy, untrack } from "svelte";
   import { _ } from "./i18n.svelte";
   import { invoke } from "@tauri-apps/api/core";
-  import { ACTIONS, type Filter, find, isWheel, keysOf, quickConnect, shown as keysShown } from "./actions";
+  import { ACTIONS, OS, type Filter, find, isWheel, keysOf, quickConnect, shown as keysShown } from "./actions";
   import { addressSession, host, KIND_COLOR, KIND_ICON, type SavedLayout, type Session, type Snippet, type TunnelStats } from "./api";
   import Icon from "./Icon.svelte";
   import SessionIcon from "./SessionIcon.svelte";
@@ -16,6 +17,8 @@
     onaction,
     onsnippet,
     onlayout,
+    ontunneledit,
+    onsnippetedit,
     onopen,
     onshow,
     onclose,
@@ -25,6 +28,9 @@
     onaction: (id: string) => void;
     onsnippet: (s: Snippet) => void;
     onlayout: (l: SavedLayout) => void;
+    /** Opens the tunnel's, or the snippet's, form, by its place in the store. */
+    ontunneledit: (i: number) => void;
+    onsnippetedit: (i: number) => void;
     onopen: (s: Session) => void;
     onshow: (key: number) => void;
     onclose: () => void;
@@ -33,7 +39,9 @@
   } = $props();
 
   /** `in`: the filters that keep the item; an action is in none, so only the unfiltered list has it. */
-  type Item = { label: string; hint: string; tags?: string; icon: string; color: string; keys?: string; in?: Filter[]; run: () => void };
+  type Item = { label: string; hint: string; tags?: string; icon: string; color: string; keys?: string; in?: Filter[]; run: () => void; acts?: Act[] };
+  /** A button at a row's end. `stay`: the palette stays open and shows what came of it. */
+  type Act = { label: string; icon: string; off?: string; stay?: boolean; run: () => void };
 
   let query = $state("");
   let sel = $state(0);
@@ -41,15 +49,20 @@
   const FILTERS: [Filter, string][] = [
     ["sessions", _("Sessions")],
     ["snippets", _("Snippets")],
+    ["tunnels", _("Tunnels")],
+    ["workspaces", _("Workspaces")],
     ["hosts", _("Hosts")],
   ];
   let list: HTMLDivElement;
   let live = $state<Record<string, TunnelStats>>({});
-  invoke<Record<string, TunnelStats>>("tunnel_stats").then((s) => (live = s));
+  const poll = () => invoke<Record<string, TunnelStats>>("tunnel_stats").then((s) => (live = s));
+  poll();
+  // A tunnel started here, or one that drops, shows as it is while the palette is open.
+  const timer = setInterval(() => app.store.tunnel.length && poll(), 1000);
+  onDestroy(() => clearInterval(timer));
 
-  function tunnel(name: string, on: boolean) {
-    invoke(on ? "tunnel_stop" : "tunnel_start", { name }).catch((e) => (app.status = String(e)));
-  }
+  const tunnel = (name: string, on: boolean) =>
+    invoke(on ? "tunnel_stop" : "tunnel_start", { name }).then(poll, (e) => (app.status = String(e)));
 
   const items = $derived.by((): Item[] => {
     const shortcuts = app.settings?.shortcuts ?? {};
@@ -71,12 +84,36 @@
       // every workspace but the one in use, the default one ("") included
       ...app.workspaceList
         .filter((w) => w.id !== app.store.id)
-        .map((w) => ({ label: _("Switch to workspace: {name}", { name: w.name || _("Default") }), hint: "", icon: "cluster", color: w.color || "var(--weak)", run: () => workspaceOp({ op: "switch", name: w.name }).catch((e) => (app.status = String(e))) })),
+        .map((w) => ({ label: _("Switch to workspace: {name}", { name: w.name || _("Default") }), hint: _("Workspace"), icon: "cluster", color: w.color || "var(--weak)", in: ["workspaces"] as Filter[], run: () => workspaceOp({ op: "switch", name: w.name }).catch((e) => (app.status = String(e))) })),
       ...app.store.layout.map((l) => ({ label: _("Open layout: {name}", { name: l.name }), hint: l.pane.map((s) => s.name).join(", "), icon: "grid-alt", color: "var(--weak)", run: () => onlayout(l) })),
-      ...app.store.snippet.map((s) => ({ label: _("Run snippet: {name}", { name: s.name }), hint: s.text.split("\n")[0], icon: "play", color: "var(--weak)", in: ["snippets"] as Filter[], run: () => onsnippet(s) })),
-      ...app.store.tunnel.map((t) => {
+      ...app.store.snippet.map((s, i) => ({
+        label: _("Run snippet: {name}", { name: s.name }),
+        hint: s.text.split("\n")[0],
+        icon: "play",
+        color: "var(--weak)",
+        in: ["snippets"] as Filter[],
+        run: () => onsnippet(s),
+        acts: [
+          { label: _("Run"), icon: "play", run: () => onsnippet(s) },
+          { label: _("Edit"), icon: "edit", run: () => onsnippetedit(i) },
+        ],
+      })),
+      ...app.store.tunnel.map((t, i) => {
         const on = !!live[t.name]?.live;
-        return { label: on ? _("Stop tunnel {name}", { name: t.name }) : _("Start tunnel {name}", { name: t.name }), hint: `${t.kind} :${t.listen_port}`, icon: "transfer-alt", color: "var(--weak)", run: () => tunnel(t.name, on) };
+        const toggle = () => tunnel(t.name, on);
+        return {
+          label: on ? _("Stop tunnel {name}", { name: t.name }) : _("Start tunnel {name}", { name: t.name }),
+          hint: on ? live[t.name].status : `${_(t.kind)} :${t.listen_port}`,
+          tags: `${t.listen_port} ${t.dest_host} ${t.ssh.host}`,
+          icon: "transfer-alt",
+          color: on ? "var(--back)" : "var(--weak)",
+          in: ["tunnels"] as Filter[],
+          run: toggle,
+          acts: [
+            on ? { label: _("Stop"), icon: "stop", stay: true, run: toggle } : { label: _("Start"), icon: "play", stay: true, run: toggle },
+            { label: _("Edit"), icon: "edit", off: on ? _("Stop the tunnel to edit it") : "", run: () => ontunneledit(i) },
+          ],
+        };
       }),
     ];
   });
@@ -101,6 +138,13 @@
     it.run();
   }
 
+  /** A row's own button: what it opens takes the palette's place, unless it stays. */
+  function act(a: Act) {
+    if (a.off) return;
+    if (!a.stay) onclose();
+    a.run();
+  }
+
   /** Picks a filter, or none when it is the one picked; the list starts again from its top. */
   function choose(f: Filter | null) {
     filter = f === filter ? null : f;
@@ -122,7 +166,10 @@
       // The keyboard goes back to the terminal before this key's keypress: without this, an Enter
       // would follow a snippet that isn't meant to run (or any command typed there).
       e.preventDefault();
-      pick(shown[sel]);
+      // With Ctrl (Cmd), the row's last button: Edit.
+      const last = shown[sel]?.acts?.at(-1);
+      if ((e.ctrlKey || e.metaKey) && last) act(last);
+      else pick(shown[sel]);
     } else if (e.key === "Escape") {
       onclose();
     }
@@ -156,12 +203,27 @@
     </div>
     <div class="list" bind:this={list}>
       {#each shown as it, i (i)}
-        <button class="flat item" class:current={i === sel} onclick={() => pick(it)} onpointermove={() => (sel = i)}>
-          <SessionIcon icon={it.icon} color={it.color} />
-          <span class="label">{it.label}</span>
-          {#if it.hint}<span class="hint">{it.hint}</span>{/if}
-          {#if it.keys}<kbd>{it.keys}</kbd>{/if}
-        </button>
+        <!-- svelte-ignore a11y_no_static_element_interactions -->
+        <div class="item" class:current={i === sel} onpointermove={() => (sel = i)}>
+          <button class="flat pick" onclick={() => pick(it)}>
+            <SessionIcon icon={it.icon} color={it.color} />
+            <span class="label">{it.label}</span>
+            {#if it.hint}<span class="hint">{it.hint}</span>{/if}
+            {#if it.keys}<kbd>{it.keys}</kbd>{/if}
+          </button>
+          <!-- The field keeps the keyboard: a press here doesn't take it. -->
+          {#each it.acts ?? [] as a, n (n)}
+            <button
+              class="flat icon-only"
+              tabindex="-1"
+              disabled={!!a.off}
+              title={a.off || (n === it.acts!.length - 1 ? `${a.label} (${OS === "macos" ? "⌘↩" : "Ctrl+Enter"})` : a.label)}
+              aria-label="{a.label}: {it.label}"
+              onmousedown={(e) => e.preventDefault()}
+              onclick={() => act(a)}><Icon name={a.icon} /></button
+            >
+          {/each}
+        </div>
       {:else}
         <p class="weak none">{_("Nothing matches.")}</p>
       {/each}
@@ -234,13 +296,22 @@
     padding: 0 5px 5px;
   }
   .item {
+    display: flex;
+    align-items: center;
+    min-height: var(--control);
+    border-radius: var(--r-control);
+  }
+  .pick {
+    flex: 1;
+    min-width: 0;
     justify-content: flex-start;
     gap: 8px;
     min-height: var(--control);
     padding: 3px 8px;
-    border-radius: var(--r-control);
     text-align: start;
     border: 0;
+    background: none;
+    color: inherit;
   }
   /* the keyboard's row is current, as in the session rack and Settings: lifted, amber at its edge */
   .item.current {

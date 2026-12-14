@@ -51,6 +51,44 @@ pub fn servers(tool: &str, dir: &str) -> Vec<String> {
     names
 }
 
+/// The servers and skills `tool` has in `dir` that aren't among the `known` ones: new since the
+/// person last chose, so they stay off in that session until ticked. Nothing is new to a session
+/// that keeps no such list. xtermium's own server goes by Settings › MCP, not by this.
+/// ponytail: a claude.ai connector shows only once its /mcp panel has toggled it (`claude`), so
+/// one added since is on until then.
+pub fn unseen(tool: &str, dir: &str, known_servers: Option<&[String]>, known_skills: Option<&[String]>) -> (Vec<String>, Vec<String>) {
+    let new = |found: Vec<String>, known: &[String]| found.into_iter().filter(|n| n != OWN && !known.contains(n)).collect();
+    (
+        known_servers.map_or(vec![], |k| new(recent_servers(tool, dir), k)),
+        known_skills.map_or(vec![], |k| new(skills(tool, dir), k)),
+    )
+}
+
+/// What Codex said in each folder, this run: it takes seconds to ask.
+static CODEX: std::sync::Mutex<Vec<(String, Vec<String>)>> = std::sync::Mutex::new(vec![]);
+
+/// `servers`, but for Codex its last answer when there is one, asked again behind it for next time.
+fn recent_servers(tool: &str, dir: &str) -> Vec<String> {
+    let last = CODEX.lock().unwrap().iter().find(|(d, _)| tool == "codex" && d == dir).map(|(_, l)| l.clone());
+    let (t, d) = (tool.to_string(), dir.to_string());
+    let ask = move || {
+        let found = servers(&t, &d);
+        if t == "codex" {
+            let mut kept = CODEX.lock().unwrap();
+            kept.retain(|(x, _)| *x != d);
+            kept.push((d, found.clone()));
+        }
+        found
+    };
+    match last {
+        Some(l) => {
+            std::thread::spawn(ask);
+            l
+        }
+        None => ask(),
+    }
+}
+
 /// The names of the skills `tool` would list in `dir` (empty: the home folder), sorted: the user's
 /// skill folders, then the project's, from `dir` up to its repository's top (only `dir` outside a
 /// repository). Plugins' skills aren't here: Claude can't turn one off on its own. omp reads its
@@ -236,8 +274,7 @@ fn strip_jsonc(s: &str) -> String {
             }
             (',', _) => {
                 // A trailing comma: the next thing that isn't blank closes the object or array.
-                let rest: String = chars.clone().collect();
-                if !matches!(rest.trim_start().chars().next(), Some('}' | ']')) {
+                if !matches!(chars.clone().find(|c| !c.is_whitespace()), Some('}' | ']')) {
                     out.push(c);
                 }
             }
@@ -258,8 +295,7 @@ fn plain(name: &str) -> bool {
 /// with `deniedMcpServers` (any server, plugins' and claude.ai connectors' too) and
 /// `skillOverrides` "off", Codex with one `-c mcp_servers.<name>.enabled=false` each and a
 /// `skills.config` list, omp with `--skills` naming the ones that stay on (its only per-run
-/// switch; its folders in `dir` are read again, so a skill added since the session was saved
-/// stays on too). Nothing touches the tools' own files. xtermium's own server is left out by
+/// switch; its folders in `dir` are read again). Nothing touches the tools' own files. xtermium's own server is left out by
 /// `agent_launch` instead, and turned off here as well in case the tool has one of its own by
 /// that name.
 pub fn turn_off(tool: &str, off: &[String], skills: &[String], dir: &str, argv: &mut Vec<String>, env: &mut Vec<(String, String)>) {
@@ -379,6 +415,24 @@ mod tests {
         assert_eq!(skill_name("\u{feff}---\nname: \"deploy\"\ndescription: x\n---\nbody"), Some("deploy".into()));
         assert_eq!(skill_name("---\ndescription: x\n---\nname: not this"), None, "only the front matter names it");
         assert_eq!(skill_name("# no front matter"), None);
+    }
+
+    #[test]
+    fn what_came_since_stays_off() {
+        let project = crate::config::dir().join("unseen-test");
+        for name in ["deploy", "review"] {
+            let d = project.join(".claude").join("skills").join(name);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("SKILL.md"), format!("---\nname: {name}\n---\n")).unwrap();
+        }
+        std::fs::write(project.join(".mcp.json"), r#"{ "mcpServers": { "old": { "command": "a" }, "added": { "command": "b" } } }"#).unwrap();
+        let dir = project.to_string_lossy().into_owned();
+        // This computer's own servers and skills are known; of the project's, one each.
+        let but = |all: Vec<String>, new: &str| all.into_iter().filter(|n| n != new && n != OWN).collect::<Vec<_>>();
+        let (s, k) = (but(servers("claude", &dir), "added"), but(skills("claude", &dir), "review"));
+        assert_eq!(unseen("claude", &dir, Some(&s), Some(&k)), (vec!["added".to_string()], vec!["review".to_string()]), "xtermium's own isn't new");
+        assert_eq!(unseen("claude", &dir, None, None), (vec![], vec![]), "a session that keeps no list");
+        let _ = std::fs::remove_dir_all(&project);
     }
 
     #[test]

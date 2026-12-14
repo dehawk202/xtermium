@@ -1427,6 +1427,17 @@ async fn agent_mcp_servers(tool: String, dir: String) -> Vec<String> {
     tauri::async_runtime::spawn_blocking(move || agent_mcp::servers(&tool, &dir)).await.unwrap_or_default()
 }
 
+/// What an AI agent session's tool learned of since its servers and skills were last chosen, which
+/// stays off in it (agent_mcp.rs `unseen`), by name.
+#[tauri::command]
+async fn agent_unseen(tool: String, dir: String, servers: Option<Vec<String>>, skills: Option<Vec<String>>) -> Vec<String> {
+    let look = move || {
+        let (a, b) = agent_mcp::unseen(&tool, &dir, servers.as_deref(), skills.as_deref());
+        [a, b].concat()
+    };
+    tauri::async_runtime::spawn_blocking(look).await.unwrap_or_default()
+}
+
 /// The skills an AI agent session's tool would list in `dir`, by name (agent_mcp.rs).
 #[tauri::command]
 async fn agent_skills(tool: String, dir: String) -> Vec<String> {
@@ -2155,6 +2166,7 @@ fn main() {
             pick_path,
             agent_mcp_servers,
             agent_skills,
+            agent_unseen,
             agent_history,
             agent_history_rename,
             agent_history_delete,
