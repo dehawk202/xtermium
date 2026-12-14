@@ -31,6 +31,10 @@ jobs:
 
       - run: npm ci
 
+      # The RDP helper's tests: its H.264 decoder here is macOS's own, which only a Mac can run.
+      - run: cargo test --locked
+        working-directory: rdp
+
       # Developer ID signing and notarization, when the repository has the Apple secrets.
       - run: sh scripts/apple-env.sh
         env:
