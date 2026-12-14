@@ -305,6 +305,10 @@ pub struct Session {
     pub still: bool,
     #[serde(default)]
     pub notes: String,
+    /// What AI assistants and scripts may do with it through xtermium's tools (agent_guard.rs).
+    /// Only the person sets it: no tool takes it or shows it.
+    #[serde(default, skip_serializing_if = "AgentRule::is_default")]
+    pub agent_rule: AgentRule,
     /// When it was made or last changed, in milliseconds since 1970 (`Store::stamp`); 0 = unknown,
     /// left out of the file so a store from before stamps reads the same on every computer.
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -323,8 +327,44 @@ impl Session {
             icon: String::new(),
             still: false,
             notes: String::new(),
+            agent_rule: AgentRule::Default,
             modified: 0,
         }
+    }
+}
+
+/// What AI assistants and scripts (the MCP server, the command line) may do with a session, from
+/// the loosest to the strictest: of two, the greater one holds. `Default` is the one in Settings ›
+/// MCP (`Settings::agent_rule`); it sits above `Allow`, since it may mean any of them.
+#[derive(Serialize, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Debug)]
+#[serde(rename_all = "lowercase")]
+pub enum AgentRule {
+    Allow,
+    #[default]
+    #[serde(rename = "")]
+    Default,
+    /// Everything that acts waits for a yes from the person at the computer.
+    Ask,
+    /// Reading only.
+    Read,
+}
+
+impl AgentRule {
+    fn is_default(&self) -> bool {
+        *self == Self::Default
+    }
+}
+
+/// A rule this version doesn't know (a newer one's, a damaged or hand-made file's) is the
+/// strictest: it was set to hold an assistant back, and the session must still load.
+impl<'de> Deserialize<'de> for AgentRule {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Ok(match serde_json::Value::deserialize(d)?.as_str() {
+            Some("") => Self::Default,
+            Some("allow") => Self::Allow,
+            Some("ask") => Self::Ask,
+            _ => Self::Read,
+        })
     }
 }
 
@@ -812,7 +852,7 @@ fn sweep(base: &Path) {
 static KEY: Mutex<Option<Key>> = Mutex::new(None);
 
 /// Encrypted files: `<name>.xtm` in the config dir.
-const FILES: [&str; 10] = ["sessions", "settings", "known", "tabs", "sync", "logins", "background", "automation-cert", "lock", "reach"];
+const FILES: [&str; 11] = ["sessions", "settings", "known", "tabs", "sync", "logins", "background", "automation-cert", "lock", "reach", "agent-log"];
 
 /// Every encrypted file there can be: `FILES`, and the workspaces' own backgrounds
 /// (`background-<workspace id>`, `Settings::background_of`).
@@ -1299,15 +1339,22 @@ impl Store {
 
     /// Sync (Settings > Workspaces): the sessions and folders of `from` come into this workspace.
     /// What both have is updated (sessions by folder and name), what's new is added, nothing is
-    /// removed.
+    /// removed. The stricter rule for assistants of the two stays: a sync never loosens one.
     pub fn sync_sessions(&mut self, from: &Store) {
         // What was here keeps its own id; what comes new gets one (`own_ids`), never the source's.
         let sessions: std::collections::HashMap<(String, String), String> = self.sessions.iter().map(|s| ((s.folder.clone(), s.name.clone()), s.id.clone())).collect();
+        let mut rules = std::collections::HashMap::<(String, String), AgentRule>::new();
+        for s in &self.sessions {
+            // Names may repeat: the strictest of them.
+            rules.entry((s.folder.clone(), s.name.clone())).and_modify(|r| *r = s.agent_rule.max(*r)).or_insert(s.agent_rule);
+        }
         let folders: std::collections::HashMap<String, String> = self.folders.iter().map(|f| (f.path.clone(), f.id.clone())).collect();
         upsert(&mut self.sessions, &from.sessions, |a, b| a.folder == b.folder && a.name == b.name);
         upsert(&mut self.folders, &from.folders, |a, b| a.path == b.path);
         for s in &mut self.sessions {
-            s.id = sessions.get(&(s.folder.clone(), s.name.clone())).cloned().unwrap_or_default();
+            let key = (s.folder.clone(), s.name.clone());
+            s.agent_rule = rules.get(&key).map_or(s.agent_rule, |r| s.agent_rule.max(*r));
+            s.id = sessions.get(&key).cloned().unwrap_or_default();
         }
         for f in &mut self.folders {
             f.id = folders.get(&f.path).cloned().unwrap_or_default();
@@ -1792,6 +1839,42 @@ mod tests {
         incoming.folders[0].tags.push("critical".into());
         assert_eq!(store.merge(incoming), (1, 0));
         assert_eq!(store.folders[0].tags, ["eu", "critical"]);
+    }
+
+    /// The rule for assistants: left out while it's the default; a value this version doesn't know
+    /// (a newer version's, synced or imported) is the strictest, and the session still loads.
+    #[test]
+    fn unknown_agent_rules_are_strict() {
+        let mut store = Store { sessions: vec![Session::new("a", "", Kind::Telnet { host: "a".into(), port: 23 })], ..Default::default() };
+        let text = toml::to_string(&store).unwrap();
+        assert!(!text.contains("agent_rule"), "{text}");
+        store.sessions[0].agent_rule = AgentRule::Ask;
+        let text = toml::to_string(&store).unwrap();
+        let back = |text: &str| toml::from_str::<Store>(text).unwrap().sessions[0].agent_rule;
+        assert_eq!(back(&text), AgentRule::Ask);
+        for (odd, rule) in [("\"later\"", AgentRule::Read), ("3", AgentRule::Read), ("[\"allow\"]", AgentRule::Read), ("\"Allow\"", AgentRule::Read), ("\"allow\"", AgentRule::Allow), ("\"\"", AgentRule::Default)] {
+            assert_eq!(back(&text.replace("\"ask\"", odd)), rule, "{odd}");
+        }
+        assert!(AgentRule::Allow < AgentRule::Default && AgentRule::Default < AgentRule::Ask && AgentRule::Ask < AgentRule::Read);
+        // In Settings, "Default" has nothing to fall back on.
+        let mut s: crate::Settings = toml::from_str("agent_rule = \"\"").unwrap();
+        s.sanitize();
+        assert_eq!(s.agent_rule, AgentRule::Read);
+        assert_eq!(toml::from_str::<crate::Settings>("").unwrap().agent_rule, AgentRule::Ask, "settings from before it");
+    }
+
+    /// Bringing another workspace's sessions in never loosens a rule, and a clone keeps them.
+    #[test]
+    fn workspace_syncs_keep_the_stricter_rule() {
+        use AgentRule::{Allow, Ask, Read};
+        const SAME: AgentRule = AgentRule::Default;
+        let s = |name: &str, rule| Session { agent_rule: rule, ..Session::new(name, "", Kind::Telnet { host: name.into(), port: 23 }) };
+        for (here, there, after) in [(Read, Allow, Read), (Ask, SAME, Ask), (SAME, Read, Read), (Allow, SAME, SAME), (SAME, Allow, SAME), (Allow, Allow, Allow)] {
+            let mut to = Store { sessions: vec![s("a", here)], ..Default::default() };
+            to.sync_sessions(&Store { sessions: vec![s("a", there), s("new", Ask)], ..Default::default() });
+            assert_eq!((to.sessions[0].agent_rule, to.sessions[1].agent_rule), (after, Ask), "{here:?} with {there:?}");
+        }
+        assert_eq!(Store { sessions: vec![s("a", Read)], ..Default::default() }.data("").unwrap().sessions[0].agent_rule, Read);
     }
 
     /// Each workspace comes out on its own and goes back where it was; the file keeps them all.

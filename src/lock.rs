@@ -372,6 +372,10 @@ fn hello_available() -> bool {
     })
 }
 
+/// Held by the tests that lock and unlock: there's one lock, and tests run side by side.
+#[cfg(test)]
+pub static TESTING: Mutex<()> = Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;

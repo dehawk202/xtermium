@@ -134,6 +134,8 @@ wiki, https://github.com/xtermium/xtermium/wiki. This file is how it's built and
   with `sync_backgrounds`, a workspace's own stays on the device; docs/sync.md "Optional files").
   `known.xtm` trusted host keys, `tabs.xtm` tabs to reopen, `sync.xtm` sync state, `lock.xtm`
   the lock's hashes and passkey (`src/lock.rs`; never sent to the UI, changed only after an unlock),
+  `agent-log.xtm` what assistants and scripts did (`src/agent_log.rs`; this device only: never synced,
+  exported, backed up or shown by a tool),
   `background.xtm` the window's background every workspace shows, and `background-<workspace id>.xtm`
   a workspace's own (a `data:` picture or shader source; `Settings::background_of(workspace)` takes ""
   or a workspace id and gives the setting and its file name; `background_set` and a sync pull of
@@ -211,7 +213,15 @@ wiki, https://github.com/xtermium/xtermium/wiki. This file is how it's built and
 New user-facing capabilities usually get a tool: add it in `automation::tools()` (schema and
 description) and `call()`, a CLI word in `cli.rs` (`USAGE`, `COMMANDS`, `parse`, the `commands`
 test), the list sentence in Settings › MCP, and its entry on the wiki's AI agents page. Tools never reveal
-passwords; AI-agent sessions/tabs are invisible to automation. UI-side actions are done by
+passwords; AI-agent sessions/tabs are invisible to automation. Every call passes
+`agent_guard::check` in `automation::call` (after `unlocked()`): the session's rule for assistants
+(`Session::agent_rule`, default `Settings::agent_rule`, Ask out of the box: allow, ask, read), the strictest of every
+saved session that reaches the same host and port, and the question to the person
+(`AgentAsk.svelte`). So a new tool is listed as reading (`READ_ONLY`) or acting
+(`agent_guard::ACTING`, with words in api.ts `AGENT_DOES`), says what it works on in
+`World::targets` if that's neither a tab nor xtermium's own data, and what the activity log may
+keep of it in `agent_log::summary`: never anything that may hold a password
+(`every_tool_is_classified` and `secrets_are_not_recorded` fail otherwise). UI-side actions are done by
 emitting an event to the main window (`automation-open`, `automation-detach`, `automation-layout`).
 Every assistant session pays for the tool list and for each answer: keep descriptions short (the
 `tools_stay_small` test holds the list's size) and answers lean (`lean`, `shown`).

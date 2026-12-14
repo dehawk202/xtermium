@@ -19,8 +19,9 @@
   import { onDestroy, tick } from "svelte";
   import { invoke } from "@tauri-apps/api/core";
   import { ACTIONS, chord, defaultKeys, isWheel, keysOf, OS, score, shown, TERMINAL_KEYS, wheelChord } from "./actions";
-  import { ACCENTS, COLORS, css, openUrl, OS_NAME, OUTLINES, type CursorShape, type Login, type ReachStatus, type Scheme, type Settings } from "./api";
+  import { ACCENTS, AGENT_RULES, COLORS, css, openUrl, OS_NAME, OUTLINES, type CursorShape, type Login, type ReachStatus, type Scheme, type Settings } from "./api";
   import About from "./About.svelte";
+  import AgentLog from "./AgentLog.svelte";
   import BackgroundPicker from "./BackgroundPicker.svelte";
   import Icon from "./Icon.svelte";
   import { appIcon } from "./images";
@@ -86,6 +87,7 @@
     ["sync", "user-circle", N_("Account and sync")],
     ["security", "lock-alt", N_("Security")],
     ["automation", "target-lock", N_("MCP")],
+    ["activity", "history", N_("Agent activity")],
     ["troubleshoot", "error", N_("Troubleshoot")],
     ["about", "info-circle", N_("About")],
   ];
@@ -201,7 +203,8 @@
       N_("Delete the cloud copy"),
     ],
     security: [N_("Encryption"), N_("Recovery passphrase"), N_("Lock"), N_("PIN"), N_("Passkey"), N_("Windows Hello"), N_("Lock after"), N_("Lock now"), N_("Trusted server keys")],
-    automation: [N_("Let AI assistants and scripts control xtermium"), N_("Listen on"), N_("Port"), N_("Token"), N_("AI assistants (MCP)"), N_("Run"), N_("Command line")],
+    automation: [N_("Let AI assistants and scripts control xtermium"), N_("Listen on"), N_("Port"), N_("Token"), N_("What assistants and scripts may do"), N_("AI assistants (MCP)"), N_("Run"), N_("Command line")],
+    activity: [N_("Keep a record of what AI assistants and scripts do through xtermium")],
     troubleshoot: [N_("Create bundle")],
     about: [N_("Built with"), N_("Check for updates"), N_("Tell me when a new version is out")],
   };
@@ -1065,6 +1068,25 @@
           <span class="row weak"><Icon name="loader-alt" spin />{_("Starting…")}</span>
         {/if}
       </div>
+      <h3>{_("What assistants and scripts may do")}</h3>
+      <div class="form">
+        <span>{_("Unless a session says")}</span>
+        <select bind:value={s.agent_rule} aria-label={_("What assistants and scripts may do")}>
+          {#each AGENT_RULES as [id, name] (id)}<option value={id}>{_(name)}</option>{/each}
+        </select>
+      </div>
+      <p class="weak">
+        {#if s.agent_rule === "read"}
+          {_("They can list and read, and change nothing: not your hosts, not this computer, not xtermium.")}
+        {:else if s.agent_rule === "ask"}
+          {_("They can list and read. Anything that acts waits until you allow it here; no answer in 2 minutes is a no.")}
+        {:else}
+          {_("They can do anything their tools can, without asking.")}
+        {/if}
+        {_("It holds for sessions left on Default, local shells, typed addresses and xtermium itself. Each session's editor has a rule of its own, which also holds for anything else that reaches the same host and port.")}
+      </p>
+      <p class="weak">{_("These rules hold for xtermium's tools, not for the computer: an assistant that has a terminal of its own can run ssh there.")}</p>
+      <p class="weak"><button class="link quiet" onclick={() => (page = "activity")}>{_("What they did is in Settings › Agent activity.")}</button></p>
       <h3>{_("AI assistants (MCP)")}</h3>
       {#if s.automation_network}
         <p class="weak">
@@ -1977,6 +1999,8 @@ xtermium close 3`}</pre>
     {:else}
       <p class="row weak"><Icon name="loader-alt" spin />{_("Loading…")}</p>
     {/if}
+  {:else if page === "activity"}
+    <AgentLog />
   {:else if page === "troubleshoot"}
     <h3>{_("Troubleshoot")}</h3>
     <p>

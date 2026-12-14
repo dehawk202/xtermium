@@ -353,10 +353,12 @@ fn call((tool, arguments): Call) -> Result<Value, String> {
     let port = s.automation_port;
     let mut sock = TcpStream::connect(("127.0.0.1", port))
         .map_err(|e| format!("xtermium isn't running (or not on port {port}): {e}"))?;
-    sock.set_read_timeout(Some(Duration::from_secs(660))).ok();
+    // A tool may wait ten minutes for output, after up to two for the person's yes (agent_guard.rs).
+    sock.set_read_timeout(Some(Duration::from_secs(780))).ok();
     let req = format!(
-        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nMcp-Session-Id: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         s.automation_token,
+        crate::automation::session_id(crate::automation::COMMAND_LINE),
         body.len()
     );
     sock.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
