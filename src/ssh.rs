@@ -1,9 +1,11 @@
 use crate::config::{self, Endpoint, Tunnel, TunnelKind};
 use crate::prompt::Prompter;
+use crate::{certs, fido};
 use anyhow::{Context, Result, anyhow, bail};
-use russh::client::{self, Handle};
+use russh::client::{self, AuthResult, Handle};
 use russh::keys::{
-    self, HashAlg, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate, agent::client::AgentClient,
+    self, HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate,
+    agent::{AgentIdentity, client::AgentClient},
 };
 use russh::{ChannelMsg, Preferred, cipher, compression};
 use std::borrow::Cow;
@@ -60,36 +62,47 @@ impl client::Handler for Client {
         Ok(())
     }
 
-    async fn check_server_key(&mut self, key: &PublicKeyOrCertificate) -> Result<bool> {
-        let PublicKeyOrCertificate::PublicKey { key, .. } = key else {
-            bail!("SSH certificates are not supported yet");
-        };
+    async fn check_server_key(&mut self, shown: &PublicKeyOrCertificate) -> Result<bool> {
         let id = format!("{}:{}", self.host, self.port);
+        // A certificate is asked for only where a trusted authority covers the host
+        // (`client_config`). One that holds up vouches for the host. One that doesn't leaves the
+        // key inside it, which the server has just proved it holds: judged as any bare key, and
+        // the question says what's wrong with the certificate.
+        let vouched = shown.certificate().map(|c| certs::check_host(c, &self.host));
+        let key = &shown.public_key();
         // `algorithm base64`, as in an OpenSSH known_hosts line.
         let line = key.to_openssh()?;
         let presented = line.split_whitespace().take(2).collect::<Vec<_>>().join(" ");
         match config::Known::with(|k| k.ssh.get(&id).cloned())? {
             Some(known) if known == presented => Ok(true),
+            None if vouched == Some(Ok(())) => Ok(true),
             // A key that changed is asked about, both fingerprints shown: a reinstalled server
             // is the common case, an attack the one to look for. No is the old refusal.
             Some(known) => {
                 let old = PublicKey::from_openssh(&known).map_or_else(|_| "unreadable".into(), |k| k.fingerprint(HashAlg::Sha256).to_string());
+                let note = match &vouched {
+                    Some(Ok(())) => "\n\nThe new key has a certificate from an authority you trust.".into(),
+                    Some(Err(why)) => format!("\n\n{why}"),
+                    None => String::new(),
+                };
                 let msg = format!(
                     "The key of {id} differs from the one you trusted before.\nThis may be an attack (a man-in-the-middle), or the server was reinstalled.\n\n\
-                     Trusted before, fingerprint:\n{old}\nPresented now, {} key fingerprint:\n{}\n\nTrust the new key and forget the old one?",
+                     Trusted before, fingerprint:\n{old}\nPresented now, {} key fingerprint:\n{}{note}\n\nTrust the new key and forget the old one?",
                     key.algorithm(),
                     key.fingerprint(HashAlg::Sha256)
                 );
                 if !self.prompt.confirm("SSH host key CHANGED", msg).await {
                     bail!("HOST KEY CHANGED for {id}. Possible man-in-the-middle. The new key was not trusted.");
                 }
-                config::Known::with(|k| k.ssh.insert(id, presented))?;
+                // A vouched host needs no key of its own remembered: its next one is the authority's word too.
+                config::Known::with(|k| if vouched == Some(Ok(())) { k.ssh.remove(&id) } else { k.ssh.insert(id, presented) })?;
                 Ok(true)
             }
             None => {
                 let fp = key.fingerprint(HashAlg::Sha256);
+                let note = vouched.and_then(Result::err).map(|why| format!("\n\n{why}")).unwrap_or_default();
                 let msg = format!(
-                    "Unknown host {id}\n{} key fingerprint:\n{fp}\n\nTrust this host and remember its key?",
+                    "Unknown host {id}\n{} key fingerprint:\n{fp}{note}\n\nTrust this host and remember its key?",
                     key.algorithm()
                 );
                 if self.prompt.confirm("Unknown host key", msg).await {
@@ -158,7 +171,7 @@ pub async fn connect(
     prompt: &Prompter,
     forward_to: Option<(String, u16, Arc<Traffic>)>,
 ) -> Result<Conn> {
-    let cfg = Arc::new(client_config(opts));
+    let cfg = Arc::new(client_config(opts, target));
     let client =
         Client { host: target.host.clone(), port: target.port, prompt: prompt.clone(), forward_to, agent: opts.agent, link: opts.link.clone() };
     let (mut handle, jump) = match jump {
@@ -168,7 +181,7 @@ pub async fn connect(
             (h, None)
         }
         Some(j) => {
-            let jh = connect_auth(j, cfg.clone(), prompt).await.with_context(|| format!("jump host {}", j.label()))?;
+            let jh = connect_auth(j, Arc::new(client_config(opts, j)), prompt).await.with_context(|| format!("jump host {}", j.label()))?;
             let ch = jh.channel_open_direct_tcpip(target.host.clone(), target.port as u32, "127.0.0.1", 0).await?;
             let h = client::connect_stream(cfg, ch.into_stream(), client).await?;
             (h, Some(jh))
@@ -257,7 +270,7 @@ impl Options {
     }
 }
 
-fn client_config(o: &Options) -> client::Config {
+fn client_config(o: &Options, to: &Endpoint) -> client::Config {
     let mut ciphers: Vec<cipher::Name> = o
         .ciphers
         .iter()
@@ -288,6 +301,7 @@ fn client_config(o: &Options) -> client::Config {
         preferred: Preferred {
             cipher: Cow::Owned(ciphers),
             compression: Cow::Owned(compression),
+            host_key_certificates: Cow::Owned(certs::host_algorithms(&to.host, &format!("{}:{}", to.host, to.port))),
             ..Preferred::DEFAULT
         },
         ..Default::default()
@@ -311,9 +325,36 @@ pub fn set_defaults(d: Defaults) {
     *DEFAULTS.lock().unwrap() = Some(d);
 }
 
-/// agent -> key file (the session's; else the default plus ~/.ssh keys) -> remembered password ->
-/// default password -> prompted password / keyboard-interactive.
+/// What a login has come to so far.
+#[derive(Default)]
+struct Login {
+    /// Why a certificate or a security key wasn't used, a sentence each: shown with the password
+    /// question and in the error, which would otherwise only say the login failed.
+    notes: Vec<String>,
+    /// A security key was asked for its touch.
+    touched: bool,
+}
+
+impl Login {
+    fn error(&self, what: &str) -> anyhow::Error {
+        if self.notes.is_empty() { anyhow!("{what}") } else { anyhow!("{what}. {}", self.notes.join(" ")) }
+    }
+}
+
+/// Logs in. Once a security key was asked for its touch, a connection that breaks counts as a
+/// refused login: trying again by itself (`reconnect`, a tab's) would ask for touch after touch.
 async fn authenticate(h: &mut Handle<Client>, ep: &Endpoint, prompt: &Prompter) -> Result<()> {
+    let mut login = Login::default();
+    match log_in(h, ep, prompt, &mut login).await {
+        Err(e) if login.touched && !refused(&e) => Err(e.context("authentication failed")),
+        r => r,
+    }
+}
+
+/// agent -> key file (the session's; else the default plus ~/.ssh keys) -> remembered password ->
+/// default password -> prompted password / keyboard-interactive. A key's certificate goes before
+/// the key itself.
+async fn log_in(h: &mut Handle<Client>, ep: &Endpoint, prompt: &Prompter, login: &mut Login) -> Result<()> {
     let d = DEFAULTS.lock().unwrap().clone().unwrap_or_default();
     let user = match (ep.user.is_empty(), d.user.is_empty()) {
         (false, _) => ep.user.clone(),
@@ -324,7 +365,7 @@ async fn authenticate(h: &mut Handle<Client>, ep: &Endpoint, prompt: &Prompter) 
     };
     let rsa_hash = h.best_supported_rsa_hash().await?.flatten();
 
-    if try_agent(h, &user, rsa_hash).await {
+    if try_agent(h, &user, rsa_hash, prompt, login).await {
         return Ok(());
     }
 
@@ -338,7 +379,8 @@ async fn authenticate(h: &mut Handle<Client>, ep: &Endpoint, prompt: &Prompter) 
             let default = (!d.key.is_empty()).then(|| crate::paths::local(&d.key));
             // The post-quantum key Settings › SSH keys makes by default comes first; a server that refuses it
             // costs one round trip before the classical ones.
-            let usual = ["id_mldsa44_ed25519", "id_ed25519", "id_ecdsa", "id_rsa"].iter().map(|k| ssh.join(k));
+            // Security keys come last, as they want a touch.
+            let usual = ["id_mldsa44_ed25519", "id_ed25519", "id_ecdsa", "id_rsa", "id_ed25519_sk", "id_ecdsa_sk"].iter().map(|k| ssh.join(k));
             default.into_iter().chain(usual).filter(|p| p.exists()).collect()
         }
     };
@@ -360,8 +402,7 @@ async fn authenticate(h: &mut Handle<Client>, ep: &Endpoint, prompt: &Prompter) 
                 continue;
             }
         };
-        let key = PrivateKeyWithHashAlg::new(Arc::new(key), rsa_hash);
-        if h.authenticate_publickey(&user, key).await?.success() {
+        if key_auth(h, &user, &path, key, rsa_hash, prompt, login).await? {
             return Ok(());
         }
     }
@@ -382,10 +423,13 @@ async fn authenticate(h: &mut Handle<Client>, ep: &Endpoint, prompt: &Prompter) 
                 (p, false, true)
             }
             (None, Some(p)) => (p, false, false),
-            (None, None) => match prompt.ask("Password", format!("Password for {user}@{}:", ep.host), true).await {
-                Some((p, r)) => (p, r, false),
-                None => bail!("cancelled"),
-            },
+            (None, None) => {
+                let notes: String = login.notes.iter().map(|n| format!("{n}\n")).collect();
+                match prompt.ask("Password", format!("{notes}Password for {user}@{}:", ep.host), true).await {
+                    Some((p, r)) => (p, r, false),
+                    None => return Err(login.error("cancelled")),
+                }
+            }
         };
         if password_auth(h, &user, &pass).await? {
             if remember {
@@ -397,10 +441,58 @@ async fn authenticate(h: &mut Handle<Client>, ep: &Endpoint, prompt: &Prompter) 
             crate::config::forget(&id);
         }
     }
-    bail!("authentication failed")
+    Err(login.error("authentication failed"))
 }
 
-/// `~/x` (or `~\x`) → the home directory's `x`.
+/// Offers the key in the file `path`: with the certificate beside it, then by itself, as ssh does.
+/// A security key's is signed for by touching it (fido.rs).
+async fn key_auth(
+    h: &mut Handle<Client>,
+    user: &str,
+    path: &std::path::Path,
+    key: PrivateKey,
+    rsa_hash: Option<HashAlg>,
+    prompt: &Prompter,
+    login: &mut Login,
+) -> Result<bool> {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let mut offers = vec![None];
+    match certs::of_key(path, key.public_key().key_data()) {
+        Some(Ok(cert)) => offers.insert(0, Some(cert)),
+        Some(Err(why)) => login.notes.push(why),
+        None => {}
+    }
+    let key = Arc::new(key);
+    for cert in offers {
+        let r = if fido::is_sk(&key.algorithm()) {
+            let id = cert.clone().map_or_else(|| key.public_key().clone().into(), AgentIdentity::from);
+            let mut signer = fido::FileKey { key: &key, name: &name, prompt, touched: &mut login.touched };
+            match fido::offer(h, user, id, None, &mut signer).await {
+                Ok(r) => r,
+                // Not asked again for the bare key: no touch came for this one.
+                Err(e) => {
+                    login.notes.push(format!("The security key of {name} wasn't used: {e:#}."));
+                    return Ok(false);
+                }
+            }
+        } else {
+            let key = PrivateKeyWithHashAlg::new(key.clone(), rsa_hash);
+            match cert.clone() {
+                Some(c) => h.authenticate_openssh_cert(user, key, c).await?,
+                None => h.authenticate_publickey(user, key).await?,
+            }
+        };
+        match (r, cert) {
+            (AuthResult::Success, _) => return Ok(true),
+            // Accepted, and the server wants something more (a password): the next steps give it.
+            (AuthResult::Failure { partial_success: true, .. }, _) => return Ok(false),
+            (_, Some(c)) => login.notes.push(certs::refused(&name, &c, user)),
+            _ => {}
+        }
+    }
+    Ok(false)
+}
+
 /// Warnings for the terminal, one line each: the session's key files (its own, its jump host's)
 /// that aren't on this computer, as `crate::paths::local` finds them. Connecting goes on with
 /// the usual keys and the password.
@@ -445,7 +537,7 @@ async fn local_agent() -> Option<Box<dyn keys::agent::client::AgentStream + Send
     }
     #[cfg(windows)]
     {
-        if let Ok(mut a) = AgentClient::connect_named_pipe(r"\.\pipe\openssh-ssh-agent").await
+        if let Ok(mut a) = AgentClient::connect_named_pipe(r"\\.\pipe\openssh-ssh-agent").await
             && a.request_identities().await.is_ok_and(|ids| !ids.is_empty())
         {
             return Some(a.into_inner());
@@ -454,40 +546,62 @@ async fn local_agent() -> Option<Box<dyn keys::agent::client::AgentStream + Send
     }
 }
 
-async fn try_agent(h: &mut Handle<Client>, user: &str, rsa_hash: Option<HashAlg>) -> bool {
+async fn try_agent(h: &mut Handle<Client>, user: &str, rsa_hash: Option<HashAlg>, prompt: &Prompter, login: &mut Login) -> bool {
     #[cfg(unix)]
     if let Ok(a) = AgentClient::connect_env().await {
-        return agent_auth(h, user, rsa_hash, a).await;
+        return agent_auth(h, user, rsa_hash, a, prompt, login).await;
     }
     #[cfg(windows)]
     {
         if let Ok(a) = AgentClient::connect_named_pipe(r"\\.\pipe\openssh-ssh-agent").await
-            && agent_auth(h, user, rsa_hash, a).await
+            && agent_auth(h, user, rsa_hash, a, prompt, login).await
         {
             return true;
         }
         if let Ok(a) = AgentClient::connect_pageant().await {
-            return agent_auth(h, user, rsa_hash, a).await;
+            return agent_auth(h, user, rsa_hash, a, prompt, login).await;
         }
     }
     false
 }
 
+/// Offers what the agent holds: certificates first, then bare keys, a security key's among them.
 async fn agent_auth<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     h: &mut Handle<Client>,
     user: &str,
     rsa_hash: Option<HashAlg>,
     mut agent: AgentClient<S>,
+    prompt: &Prompter,
+    login: &mut Login,
 ) -> bool {
-    let Ok(ids) = agent.request_identities().await else { return false };
+    let Ok(mut ids) = agent.request_identities().await else { return false };
+    ids.sort_by_key(|id| matches!(id, AgentIdentity::PublicKey { .. }));
     for id in ids {
-        let keys::agent::AgentIdentity::PublicKey { key, .. } = id else { continue };
-        let key: PublicKey = key;
-        let hash = if key.algorithm().is_rsa() { rsa_hash } else { None };
-        if let Ok(r) = h.authenticate_publickey_with(user, key, hash, &mut agent).await
-            && r.success()
+        let name = format!("{} in your SSH agent", if id.comment().is_empty() { "a key" } else { id.comment() });
+        let algorithm = id.public_key().algorithm();
+        let hash = if algorithm.clone().is_rsa() { rsa_hash } else { None };
+        let cert = match &id {
+            AgentIdentity::Certificate { certificate, .. } => Some(certificate.clone()),
+            AgentIdentity::PublicKey { .. } => None,
+        };
+        if let Some(c) = &cert
+            && let Some(p) = certs::problem(c, None)
         {
-            return true;
+            login.notes.push(certs::unused(&name, Some(c), p));
+            continue;
+        }
+        let mut signer = fido::AgentKey { agent: &mut agent, name: &name, prompt, touched: &mut login.touched };
+        let r = fido::offer(h, user, id, hash, &mut signer).await;
+        match (r, cert) {
+            (Ok(AuthResult::Success), _) => return true,
+            (Ok(AuthResult::Failure { partial_success: true, .. }), _) => {}
+            (Ok(_), Some(c)) => login.notes.push(certs::refused(&name, &c, user)),
+            // Its answer may still come, so the agent can't be asked anything else.
+            (Err(e), _) if fido::is_sk(&algorithm) => {
+                login.notes.push(format!("The security key of {name} wasn't used: {e:#}."));
+                return false;
+            }
+            _ => {}
         }
     }
     false
@@ -796,7 +910,7 @@ async fn reconnect(
 }
 
 /// The server turned the login down, or the user cancelled it.
-fn refused(e: &anyhow::Error) -> bool {
+pub fn refused(e: &anyhow::Error) -> bool {
     let s = format!("{e:#}");
     s.contains("authentication failed") || s.contains("cancelled")
 }
@@ -932,11 +1046,11 @@ mod tests {
 
     /// An [`Echo`] server on a free port, offering `preferred`.
     async fn echo_server(preferred: russh::Preferred) -> u16 {
-        let cfg = Arc::new(russh::server::Config {
-            keys: vec![keys::PrivateKey::random(&mut rand::rng(), keys::Algorithm::Ed25519).unwrap()],
-            preferred,
-            ..Default::default()
-        });
+        serve_echo(russh::server::Config { keys: vec![certs::tests::key()], preferred, ..Default::default() }).await
+    }
+
+    async fn serve_echo(cfg: russh::server::Config) -> u16 {
+        let cfg = Arc::new(cfg);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(async move {
@@ -1127,6 +1241,231 @@ mod tests {
         assert!(!asked.lock().unwrap().iter().any(|t| t == "Password"), "{:?}", asked.lock().unwrap());
     }
 
+    /// Logs in to the echo server at `port` as `user` with `key` (and `cert` beside it), answering
+    /// no question but the host key's. Returns the outcome and what was asked.
+    async fn with_key(port: u16, user: &str, key: &PrivateKey, cert: Option<&keys::Certificate>) -> (Result<Conn>, Vec<String>) {
+        static N: AtomicU64 = AtomicU64::new(0);
+        let path = test_home().join(format!("key-{}", N.fetch_add(1, Relaxed)));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, key.to_openssh(keys::ssh_key::LineEnding::LF).unwrap()).unwrap();
+        if let Some(c) = cert {
+            std::fs::write(certs::beside(&path), c.to_openssh().unwrap()).unwrap();
+        }
+        let (prompter, rx) = Prompter::new();
+        let asked = std::thread::spawn(move || {
+            // A touch isn't answered: the software key signs by itself, and an answer is Cancel.
+            let (mut texts, mut held) = (vec![], vec![]);
+            for req in rx {
+                texts.push(format!("{}: {}", req.title, req.text));
+                match req.title.as_str() {
+                    fido::TITLE => held.push(req),
+                    t => {
+                        let a = (t == "Unknown host key").then(Default::default);
+                        let _ = req.reply.send(a);
+                    }
+                }
+            }
+            texts
+        });
+        let target = Endpoint { host: "127.0.0.1".into(), port, user: user.into(), key: path.to_string_lossy().as_ref().into(), ..Default::default() };
+        let r = connect(&target, None, &Options::of(None), &prompter, None).await;
+        // A connection keeps a prompter of its own; the questions are over once logged in.
+        let r = match r {
+            Ok(c) => {
+                let _ = c.handle.disconnect(russh::Disconnect::ByApplication, "", "en").await;
+                Ok(c)
+            }
+            e => e,
+        };
+        drop(prompter);
+        let texts = match &r {
+            Ok(_) => vec![],
+            Err(_) => asked.join().unwrap(),
+        };
+        (r, texts)
+    }
+
+    /// The certificate beside a key logs in where the key alone is refused; one that can't be
+    /// used is passed over, and the password question and the error say why.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn logs_in_with_a_certificate() {
+        use keys::ssh_key::certificate::CertType::User;
+        let port = echo_server(russh::Preferred::DEFAULT).await;
+        let (ca, key) = (certs::tests::key(), certs::tests::key());
+        let cert = |names: &[&str], valid| certs::tests::cert(&ca, key.public_key(), User, names, valid);
+        with_key(port, "sotiris", &key, Some(&cert(&["sotiris"], (-60, 60)))).await.0.expect("logged in");
+        let (r, _) = with_key(port, "sotiris", &key, None).await;
+        assert_eq!(format!("{:#}", r.err().unwrap()), "cancelled", "the key alone isn't known there");
+        for (cert, why) in [
+            (cert(&["sotiris"], (-60, -30)), "it expired on"),
+            (cert(&["sotiris"], (600, 900)), "it isn't valid before"),
+            (cert(&["root"], (-60, 60)), "it's for root, not for sotiris"),
+            (certs::tests::cert(&ca, ca.public_key(), User, &["sotiris"], (-60, 60)), "it belongs to another key"),
+        ] {
+            let (r, asked) = with_key(port, "sotiris", &key, Some(&cert)).await;
+            let e = format!("{:#}", r.err().unwrap());
+            assert!(e.contains(why), "{e} lacks {why}");
+            assert!(asked.iter().any(|q| q.starts_with("Password: ") && q.contains(why)), "{asked:?}");
+        }
+    }
+
+    /// Both kinds of security key log in from their key file, by themselves and with a
+    /// certificate: russh's server checks the signature as sshd does.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn logs_in_with_a_security_key() {
+        let port = echo_server(russh::Preferred::DEFAULT).await;
+        let ca = certs::tests::key();
+        for key in fido::tests::keys() {
+            with_key(port, "touch", &key, None).await.0.expect("logged in by its signature");
+            let cert = certs::tests::cert(&ca, key.public_key(), keys::ssh_key::certificate::CertType::User, &["sotiris"], (-60, 60));
+            with_key(port, "sotiris", &key, Some(&cert)).await.0.expect("logged in by its certificate");
+        }
+    }
+
+    /// A connection that breaks while the security key waits for its touch ends as a refused
+    /// login, so nothing reconnects by itself and asks again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_touch_is_asked_for_once() {
+        let port = serve_echo(russh::server::Config {
+            keys: vec![certs::tests::key()],
+            inactivity_timeout: Some(Duration::from_secs(1)),
+            ..Default::default()
+        })
+        .await;
+        let path = test_home().join("key-untouched");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, fido::tests::untouched().to_openssh(keys::ssh_key::LineEnding::LF).unwrap()).unwrap();
+        let (prompter, questions) = Prompter::new();
+        let touches = Arc::new(AtomicU64::new(0));
+        let n = touches.clone();
+        std::thread::spawn(move || {
+            for req in questions {
+                if req.title == fido::TITLE {
+                    n.fetch_add(1, Relaxed);
+                    // Cancelled only after the server has hung up.
+                    std::thread::sleep(Duration::from_secs(3));
+                }
+                let a = match req.title.as_str() {
+                    fido::TITLE => None,
+                    _ => Some(("pw".to_string(), false)),
+                };
+                let _ = req.reply.send(a);
+            }
+        });
+        let target = Endpoint { host: "127.0.0.1".into(), port, user: "touch".into(), key: path.to_string_lossy().as_ref().into(), ..Default::default() };
+        let e = connect(&target, None, &Options::of(None), &prompter, None).await.map(drop).unwrap_err();
+        assert!(refused(&e) && format!("{e:#}").starts_with("authentication failed"), "{e:#}");
+        assert_eq!(touches.load(Relaxed), 1);
+    }
+
+    /// Certificates and security keys against a real sshd, and an agent of the same host over
+    /// TCP (socat). Every key file in the folder XTERMIUM_TEST_KEYS whose name starts with `ok`
+    /// has to log in as sotiris, and every one with `no` mustn't; `host_ca.pub` there signed the
+    /// server's key. Software security keys are made here and put in `soft_keys`, which has to be
+    /// among the server's AuthorizedKeysFile.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs a sshd at XTERMIUM_TEST_SSH set up from the keys in XTERMIUM_TEST_KEYS"]
+    async fn against_a_real_sshd() {
+        test_home();
+        let var = |n: &str| std::env::var(n).unwrap();
+        let (at, dir) = (var("XTERMIUM_TEST_SSH"), std::path::PathBuf::from(var("XTERMIUM_TEST_KEYS")));
+        let (host, port) = at.rsplit_once(':').unwrap();
+        let soft = fido::tests::keys();
+        let lines: String = soft.iter().map(|k| k.public_key().to_openssh().unwrap() + "\n").collect();
+        std::fs::write(dir.join("soft_keys"), lines).unwrap();
+        for (k, name) in soft.iter().zip(["ok_soft_ed25519_sk", "ok_soft_ecdsa_sk"]) {
+            std::fs::write(dir.join(name), k.to_openssh(keys::ssh_key::LineEnding::LF).unwrap()).unwrap();
+        }
+        let questions = || {
+            let (prompter, rx) = Prompter::new();
+            let asked = Arc::new(Mutex::new(vec![]));
+            let a = asked.clone();
+            std::thread::spawn(move || {
+                let mut held = vec![];
+                for req in rx {
+                    a.lock().unwrap().push(req.title.clone());
+                    if req.title == fido::TITLE {
+                        held.push(req);
+                    } else {
+                        let _ = req.reply.send((req.title == "Unknown host key").then(Default::default));
+                    }
+                }
+            });
+            (prompter, asked)
+        };
+        let mut target = Endpoint { host: host.into(), port: port.parse().unwrap(), user: "sotiris".into(), ..Default::default() };
+        // The server proves itself by its certificate: no question about its key.
+        certs::add_ca(&std::fs::read_to_string(dir.join("host_ca.pub")).unwrap(), host).unwrap();
+        let mut names: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        names.retain(|n| !n.ends_with(".pub") && (n.starts_with("ok") || n.starts_with("no")));
+        names.sort();
+        for n in names {
+            target.key = dir.join(&n).to_string_lossy().as_ref().into();
+            let (prompter, asked) = questions();
+            let r = connect(&target, None, &Options::of(None), &prompter, None).await.map(drop);
+            let asked = asked.lock().unwrap().join(", ");
+            println!("{n}: {} [{asked}]", r.as_ref().map_or_else(|e| format!("{e:#}"), |_| "logged in".into()));
+            assert_eq!(r.is_ok(), n.starts_with("ok"), "{n}");
+            assert!(!asked.contains("host key"), "{n}: {asked}");
+        }
+        // Each agent named holds one identity.
+        for at in var("XTERMIUM_TEST_AGENTS").split(',') {
+            let agent = AgentClient::connect(TcpStream::connect(at).await.unwrap());
+            let (prompter, asked) = questions();
+            let client = Client { host: host.into(), port: target.port, prompt: prompter.clone(), forward_to: None, agent: false, link: None };
+            let cfg = Arc::new(client_config(&Options::of(None), &target));
+            let mut h = client::connect_stream(cfg, dial(host, target.port).await.unwrap(), client).await.unwrap();
+            let mut login = Login::default();
+            let ok = agent_auth(&mut h, "sotiris", None, agent, &prompter, &mut login).await;
+            println!("agent {at}: {ok} {:?} [{}]", login.notes, asked.lock().unwrap().join(", "));
+            assert!(ok, "{at}");
+        }
+    }
+
+    /// A trusted authority's certificate lets a host in without a question; a bad one, or a key
+    /// that differs from the remembered one, is asked about as ever.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn host_certificates_need_a_trusted_authority() {
+        use keys::ssh_key::certificate::CertType::Host;
+        test_home();
+        let (ca, host) = (certs::tests::key(), certs::tests::key());
+        // "localhost", as the other tests' 127.0.0.1 mustn't be covered.
+        let server = |names: &'static [&'static str], valid| {
+            let cert = certs::tests::cert(&ca, host.public_key(), Host, names, valid);
+            serve_echo(russh::server::Config { keys: vec![host.clone()], certificates: vec![cert], ..Default::default() })
+        };
+        let questions = async |port: u16| {
+            let (prompter, rx) = Prompter::new();
+            let asked = Arc::new(Mutex::new(vec![]));
+            let a = asked.clone();
+            std::thread::spawn(move || {
+                for req in rx {
+                    a.lock().unwrap().push(format!("{}: {}", req.title, req.text));
+                    let _ = req.reply.send(None);
+                }
+            });
+            let mut target = Endpoint { host: "localhost".into(), port, user: "tester".into(), ..Default::default() };
+            target.password = Some("pw".into());
+            let ok = connect(&target, None, &Options::of(None), &prompter, None).await.is_ok();
+            (ok, asked.lock().unwrap().join("|"))
+        };
+        let good = server(&["localhost"], (-60, 600)).await;
+        let (ok, asked) = questions(good).await;
+        assert!(!ok && asked.starts_with("Unknown host key") && !asked.contains("certificate"), "no authority is trusted yet: {asked}");
+        certs::add_ca(&ca.public_key().to_openssh().unwrap(), "localhost").unwrap();
+        assert_eq!(questions(good).await, (true, String::new()));
+        let (ok, asked) = questions(server(&["localhost"], (-60, -30)).await).await;
+        assert!(!ok && asked.starts_with("Unknown host key") && asked.contains("it expired on"), "{asked}");
+        let (ok, asked) = questions(server(&["db"], (-60, 600)).await).await;
+        assert!(!ok && asked.contains("it's for db, not for localhost"), "{asked}");
+        // The host was known by another key before.
+        let old = certs::tests::key().public_key().to_openssh().unwrap();
+        let old = old.split(' ').take(2).collect::<Vec<_>>().join(" ");
+        config::Known::with(|k| k.ssh.insert(format!("localhost:{good}"), old)).unwrap();
+        let (ok, asked) = questions(good).await;
+        assert!(!ok && asked.starts_with("SSH host key CHANGED") && asked.contains("from an authority you trust"), "{asked}");
+    }
+
     /// A client asked the echo server for agent forwarding.
     static AGENT_ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -1210,6 +1549,17 @@ mod tests {
         }
         async fn auth_password(&mut self, _: &str, pw: &str) -> Result<russh::server::Auth> {
             Ok(if pw == "pw" { russh::server::Auth::Accept } else { russh::server::Auth::reject() })
+        }
+        /// The user "touch" logs in with a security key's signature alone (russh has checked it).
+        async fn auth_publickey(&mut self, user: &str, key: russh::server::VerifiedPublicKey<'_>) -> Result<russh::server::Auth> {
+            let ok = user == "touch" && fido::is_sk(&key.public_key.algorithm());
+            Ok(if ok { russh::server::Auth::Accept } else { russh::server::Auth::reject() })
+        }
+        /// A certificate logs in whom it names (russh has checked its dates and signatures; any
+        /// authority is fine here).
+        async fn auth_openssh_certificate(&mut self, user: &str, cert: &keys::Certificate) -> Result<russh::server::Auth> {
+            let ok = cert.valid_principals().iter().any(|p| p == user);
+            Ok(if ok { russh::server::Auth::Accept } else { russh::server::Auth::reject() })
         }
         async fn channel_open_session(
             &mut self,

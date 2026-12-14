@@ -1484,6 +1484,10 @@ pub struct Known {
     /// `host:port` → SHA-256 of a BMC's (self-signed) HTTPS certificate (kvm.rs)
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub https: BTreeMap<String, String>,
+    /// Certificate authorities the person added for SSH servers: `algorithm base64` → the hosts
+    /// each may vouch for, `*.example.com,!old.example.com` (certs.rs)
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub ca: BTreeMap<String, String>,
 }
 
 static KNOWN: Mutex<Option<Known>> = Mutex::new(None);

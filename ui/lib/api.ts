@@ -394,6 +394,8 @@ export type Meta = {
   ended: boolean;
   /** The connection dropped after it was up: the tab may reconnect by itself. */
   lost: boolean;
+  /** The login was refused or cancelled: retrying by itself would only ask again (terminals). */
+  refused?: boolean;
   /** The shell's folder as it reports it (OSC 7), "" until it does (terminals). */
   cwd?: string;
   /** Ctrl is over a link. */

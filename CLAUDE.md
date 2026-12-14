@@ -76,7 +76,9 @@ wiki, https://github.com/xtermium/xtermium/wiki. This file is how it's built and
   <folder>` from File Explorer's "Open in xtermium", `src/explorer.rs`, HKCU registry, Windows),
   importers (`src/formats/`), **AI agent sessions' MCP servers and skills** (`src/agent_mcp.rs`:
   read from each tool's own config, turned off per session), **Settings › SSH keys**
-  (`src/sshkeys.rs`: the key pairs in `~/.ssh`), path-field suggestions (`src/paths.rs`), and **around the app itself** (`src/support.rs`): desktop
+  (`src/sshkeys.rs`: the key pairs in `~/.ssh`), SSH certificates (`src/certs.rs`: a key's
+  own, offered before it, and servers' ones by the authorities in `Known::ca`) and FIDO2 security keys
+  (`src/fido.rs`: through the agent, on Windows through webauthn.dll too), path-field suggestions (`src/paths.rs`), and **around the app itself** (`src/support.rs`): desktop
   notifications and start-at-login (Tauri plugins), the process priority, the login shell's
   environment for programs the app starts on macOS and Linux (`shell_env`: PATH and exports an
   app started from the desktop lacks; Windows npm `.cmd` shims go through cmd, `term::through_cmd`), the build number

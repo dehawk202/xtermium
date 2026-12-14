@@ -629,6 +629,7 @@ impl Device {
         !(self.store.sessions.is_empty()
             && self.store.tunnels.is_empty()
             && self.known.ssh.is_empty()
+            && self.known.ca.is_empty()
             && self.known.rdp.is_empty())
     }
 }

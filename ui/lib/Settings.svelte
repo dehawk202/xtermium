@@ -202,7 +202,7 @@
       N_("Sync now"),
       N_("Delete the cloud copy"),
     ],
-    security: [N_("Encryption"), N_("Recovery passphrase"), N_("Lock"), N_("PIN"), N_("Passkey"), N_("Windows Hello"), N_("Lock after"), N_("Lock now"), N_("Trusted server keys")],
+    security: [N_("Encryption"), N_("Recovery passphrase"), N_("Lock"), N_("PIN"), N_("Passkey"), N_("Windows Hello"), N_("Lock after"), N_("Lock now"), N_("Trusted server keys"), N_("Certificate authorities for SSH servers")],
     automation: [N_("Let AI assistants and scripts control xtermium"), N_("Listen on"), N_("Port"), N_("Token"), N_("What assistants and scripts may do"), N_("AI assistants (MCP)"), N_("Run"), N_("Command line")],
     activity: [N_("Keep a record of what AI assistants and scripts do through xtermium")],
     troubleshoot: [N_("Create bundle")],
@@ -746,11 +746,23 @@
   // ---- SSH keys: the key pairs in ~/.ssh (src/sshkeys.rs) ----
   /** SSH key pairs and trusted keys read five to a page. */
   const PER_PAGE = 5;
-  /** `strength`: "quantum" (post-quantum hybrid), "broken" (crackable), "weak" (below today's guidance) or "". */
-  type SshKey = { name: string; kind: string; comment: string; fingerprint: string; public: string; encrypted: boolean; strength: string };
+  /** A key's certificate (src/certs.rs): who it's for, its dates (Unix seconds, null: no limit), the authority's fingerprint, and why it isn't used. */
+  type SshCert = { key_id: string; principals: string[]; from: number | null; until: number | null; ca: string; problem: string | null };
+  /** `strength`: "quantum" (post-quantum hybrid), "hardware" (on a security key), "broken" (crackable), "weak" (below today's guidance) or "". */
+  type SshKey = { name: string; kind: string; comment: string; fingerprint: string; public: string; encrypted: boolean; strength: string; cert: SshCert | null };
+  /** Why a certificate isn't offered: its badge and tooltip. */
+  const CERT_PROBLEM: Record<string, [string, string]> = {
+    expired: [N_("Expired"), N_("Servers refuse it: ask for a new one. The key is tried by itself until then.")],
+    early: [N_("Not valid yet"), N_("It starts later. Check this computer's clock if that's a surprise.")],
+    host: [N_("Server certificate"), N_("It names a server, not a person, so it can't log you in.")],
+    other: [N_("Another key's"), N_("It was made for another key than the one beside it.")],
+    unreadable: [N_("Unreadable"), N_("The file isn't an OpenSSH certificate.")],
+  };
+  const certDate = (secs: number) => new Date(secs * 1000).toLocaleString([], { dateStyle: "medium", timeStyle: "short" });
   /** Each key strength's badge: its text, colour class and tooltip. */
   const STRENGTH: Record<string, [string, string, string]> = {
     quantum: [N_("Post-quantum"), "ok", N_("A post-quantum hybrid key: safe against attacks by quantum computers as well.")],
+    hardware: [N_("Security key"), "ok", N_("The private key never leaves a FIDO2 security key: every login wants its touch.")],
     broken: [N_("Crackable"), "bad", N_("DSA, or RSA under 2048 bits: can be broken today, and current OpenSSH servers refuse it. Make a new key and replace this one.")],
     weak: [N_("Weak"), "warn", N_("RSA under 3072 bits: still accepted, but below current guidance for keys used past 2030.")],
   };
@@ -830,14 +842,27 @@
     }[kind] as [string, string, string, string];
   };
 
-  type Known = { ssh: Record<string, string>; rdp: Record<string, string>; https?: Record<string, string> };
+  /** `ca`: certificate authorities for SSH servers, by key, with the hosts each may vouch for. */
+  type Known = { ssh: Record<string, string>; rdp: Record<string, string>; https?: Record<string, string>; ca?: Record<string, string> };
   let known = $state<Known | null>(null);
   $effect(() => {
     if (page === "security" && !known) invoke<Known>("known_keys").then((k) => (known = k));
   });
-  async function forget(kind: "ssh" | "rdp" | "https", id: string) {
+  async function forget(kind: "ssh" | "rdp" | "https" | "ca", id: string) {
     await invoke("forget_key", { kind, id });
     known = await invoke<Known>("known_keys");
+  }
+  let newCa = $state({ key: "", hosts: "", error: "" });
+  async function addCa() {
+    newCa.error = "";
+    try {
+      const fingerprint = await invoke<string>("host_ca_add", { key: newCa.key, hosts: newCa.hosts });
+      newCa = { key: "", hosts: "", error: "" };
+      known = await invoke<Known>("known_keys");
+      toast(_("Trusted the authority {fingerprint}.", { fingerprint }));
+    } catch (e) {
+      newCa.error = String(e);
+    }
   }
   /** Trusted keys: fuzzy search over host and key, five to a page. */
   let keyQuery = $state("");
@@ -1650,6 +1675,25 @@ xtermium close 3`}</pre>
             </div>
             <pre class="public" aria-label={_("Public key")}>{k.public}</pre>
             <span class="weak fingerprint">{k.fingerprint}</span>
+            {#if k.cert}
+              {@const c = k.cert}
+              <div class="cert">
+                <span>{_("Certificate")}{c.key_id ? ` ${c.key_id}` : ""}
+                  {#if c.problem}{@const [label, why] = CERT_PROBLEM[c.problem]}<span class="strength {c.problem === "expired" ? "bad" : "warn"}" title={_(why)}><Icon name="error" size={13} />{_(label)}</span>{/if}</span>
+                {#if c.ca}
+                  <span class="weak"
+                    >{c.principals.length ? _("For {logins}", { logins: c.principals.join(", ") }) : _("Names no login")} · {c.from && c.until
+                      ? _("valid {from} to {until}", { from: certDate(c.from), until: certDate(c.until) })
+                      : c.until
+                        ? _("valid until {until}", { until: certDate(c.until) })
+                        : c.from
+                          ? _("valid from {from}", { from: certDate(c.from) })
+                          : _("never expires")}</span
+                  >
+                  <span class="weak fingerprint">{_("Signed by {ca}", { ca: c.ca })}</span>
+                {/if}
+              </div>
+            {/if}
           </div>
         {/each}
       </div>
@@ -1686,6 +1730,7 @@ xtermium close 3`}</pre>
       <p class="weak">{_("Few SSH servers accept post-quantum keys yet. Where one is refused, sessions fall back to your other keys or the password; make an Ed25519 key for those servers.")}</p>
     {/if}
     <p class="weak">{_("A passphrase keeps the key safe if the file is copied; xtermium asks for it when the key is used.")}</p>
+    <p class="weak">{_("Certificates and security key files come from ssh-keygen: put id_x-cert.pub beside id_x, and xtermium offers it first.")}</p>
     {#if newKey.error}<p class="error">{newKey.error}</p>{/if}
     <div class="row">
       <button class="primary" disabled={newKey.busy} onclick={createKey}>{#if newKey.busy}<Icon name="loader-alt" spin />{:else}<Icon name="plus" />{/if}{_("Create key")}</button>
@@ -1996,6 +2041,28 @@ xtermium close 3`}</pre>
           <button class="flat" disabled={keyPage >= keyPages - 1} onclick={() => keyPage++}>{_("Next")}</button>
         </div>
       {/if}
+      <h3>{_("Certificate authorities for SSH servers")}</h3>
+      <p class="weak">{_("A server whose certificate is signed by one of these is trusted without a question, if the certificate is valid and names the host you connect to. Add only an authority you run or know: it can vouch for every host you list.")}</p>
+      {#if Object.keys(known.ca ?? {}).length}
+        <div class="keys">
+          {#each Object.entries(known.ca ?? {}) as [key, hosts] (key)}
+            <div class="row key">
+              <Icon name="lock-alt" color="var(--k-ssh)" />
+              <span class="grow">{hosts.replaceAll(",", ", ")}</span>
+              <code class="weak" title={key}>{short(key)}</code>
+              <button class="flat icon-only" title={_("Remove")} aria-label={_("Remove the authority for {hosts}", { hosts })} onclick={() => forget("ca", key)}><Icon name="trash" /></button>
+            </div>
+          {/each}
+        </div>
+      {/if}
+      <div class="form">
+        <span>{_("Public key")}</span>
+        <input bind:value={newCa.key} placeholder="ssh-ed25519 AAAA…" spellcheck="false" aria-label={_("The authority's public key")} />
+        <span>{_("Hosts")}</span>
+        <input bind:value={newCa.hosts} placeholder="*.example.com, 192.0.2.*" spellcheck="false" aria-label={_("The hosts it may vouch for")} onkeydown={(e) => e.key === "Enter" && newCa.key.trim() && addCa()} />
+      </div>
+      {#if newCa.error}<p class="error">{newCa.error}</p>{/if}
+      <div class="row"><button disabled={!newCa.key.trim()} onclick={addCa}><Icon name="plus" />{_("Trust this authority")}</button></div>
     {:else}
       <p class="row weak"><Icon name="loader-alt" spin />{_("Loading…")}</p>
     {/if}
@@ -2271,6 +2338,12 @@ xtermium close 3`}</pre>
     display: flex;
     flex-direction: column;
     gap: 3px;
+  }
+  .cert {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    font-size: var(--t-s);
   }
   .public {
     margin: 0;

@@ -610,8 +610,9 @@
     if (meta.alive) return void (upSince = Date.now());
     // Up for a while before it dropped: a new run of retries.
     if (Date.now() - upSince > 20_000) attempt = 0;
-    // Once retrying, failed connects count too: the network may still be down.
-    const drop = meta.lost || (attempt > 0 && !meta.ended);
+    // Once retrying, failed connects count too: the network may still be down. Not a refused or
+    // cancelled login, whose password or security key would be asked for over and over.
+    const drop = meta.lost || (attempt > 0 && !meta.ended && !meta.refused);
     if (app.settings?.auto_reconnect && drop && attempt < RETRIES && !remote) {
       // 3, 6, 12, 24, then 30 s: the first wait leaves time for a brief blip to pass.
       const wait = Math.min(30, 3 * 2 ** attempt) * 1000;

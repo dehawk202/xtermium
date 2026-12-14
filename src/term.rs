@@ -353,6 +353,8 @@ struct Meta {
     ended: bool,
     /// The connection dropped after it was up: the UI may reconnect by itself.
     lost: bool,
+    /// The login was refused or cancelled: retrying by itself would only ask again.
+    refused: bool,
     /// The shell's folder, as it reports it (OSC 7); "" until it does. The file panel follows it.
     cwd: String,
     /// Ctrl is over a link: the pointer becomes a hand.
@@ -422,6 +424,7 @@ struct Inner {
     ended: bool,
     /// The connection dropped (ssh::Lost): the UI may reconnect by itself.
     lost: bool,
+    refused: bool,
     closed: bool,
     look: Look,
     size: (usize, usize),
@@ -738,6 +741,7 @@ impl Inner {
             alive: true,
             ended: false,
             lost: false,
+            refused: false,
             find: None,
             hover: None,
             closed: false,
@@ -803,6 +807,7 @@ impl Tab {
             move |r: anyhow::Result<()>| {
                 let ended = r.is_ok();
                 let lost = r.as_ref().err().is_some_and(|e| e.is::<ssh::Lost>());
+                let refused = r.as_ref().err().is_some_and(ssh::refused);
                 let why = match r {
                     Ok(()) => String::new(),
                     Err(e) => format!("\r\n\x1b[31m{e:#}\x1b[0m"),
@@ -811,6 +816,7 @@ impl Tab {
                 if i.generation == generation {
                     i.ended = ended;
                     i.lost = lost;
+                    i.refused = refused;
                     // The keys are handled by the UI (Return, Esc, Backspace, Ctrl+C, S) and by
                     // key() below (R).
                     i.term.advance_bytes(format!(
@@ -892,6 +898,7 @@ impl Tab {
             i.alive = true;
             i.ended = false;
             i.lost = false;
+            i.refused = false;
             (i.scroll, i.sel, i.drag, i.find, i.hover) = (0, None, None, None, None);
             i.resend();
             i.generation
@@ -1566,6 +1573,7 @@ impl Inner {
             alive: self.alive,
             ended: self.ended,
             lost: self.lost,
+            refused: self.refused,
             cwd: self.term.get_current_dir().map(|u| percent_decode(u.path())).unwrap_or_default(),
             link: self.hover.is_some(),
             scrolled: self.scroll > 0,
