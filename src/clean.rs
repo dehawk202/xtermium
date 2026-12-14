@@ -381,6 +381,7 @@ impl Settings {
         }
         self.ssh_keepalive = self.ssh_keepalive.min(3600);
         self.rdp_quality = self.rdp_quality.min(2);
+        self.rdp_threads = self.rdp_threads.min(256);
         if !crate::settings::COOP_IDLE.contains(&self.coop_idle) {
             self.coop_idle = d.coop_idle;
         }

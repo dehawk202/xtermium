@@ -177,6 +177,7 @@
       N_("Reconnect by itself when a connection drops (up to 8 tries, waiting longer each time)"),
       N_("Remote desktop"),
       N_("Picture"),
+      N_("Processor threads"),
       N_("Shared clipboard"),
       N_("Sound"),
       N_("The Windows key and system shortcuts (Win+E, Alt+Tab) go to the remote desktop while it has the keyboard"),
@@ -1732,6 +1733,11 @@ xtermium close 3`}</pre>
       <QualityBar bind:value={s.rdp_quality} />
     </div>
     <p class="weak">{_("For RDP sessions that don't have their own setting. Applies the next time a session connects.")}</p>
+    <div class="form">
+      <span>{_("Processor threads")}</span>
+      <div class="row"><input type="number" min="0" max="256" aria-label={_("Processor threads")} bind:value={s.rdp_threads} />{_("0 uses all {n} of this computer", { n: navigator.hardwareConcurrency })}</div>
+    </div>
+    <p class="weak">{_("How many decode an RDP desktop's picture when the server doesn't send H.264. Fewer use less power, but video may play slower. Applies the next time a session connects, on this device only.")}</p>
     <div class="form">
       <span>{_("Shared clipboard")}</span>
       <div class="row wrap" role="group" aria-label={_("Shared clipboard")}>

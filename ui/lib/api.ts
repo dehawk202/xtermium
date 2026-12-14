@@ -227,6 +227,8 @@ export type Settings = {
   ssh_keepalive: number;
   ssh_compression: boolean;
   rdp_quality: number;
+  /** Threads that decode RDP pictures on this device; 0 for one per core. */
+  rdp_threads: number;
   /** What crosses RDP's shared clipboard: 1 this computer's to the desktop, 2 the desktop's here, 3 both, 0 nothing. */
   rdp_clipboard: number;
   /** Where RDP desktops' sound plays: 0 on this computer, 1 on the remote computer, 2 nowhere. */

@@ -6,7 +6,10 @@
 #[path = "../../src/rdp_proto.rs"]
 mod proto;
 mod clip;
+mod h264;
 mod sound;
+#[cfg(target_os = "macos")]
+mod videotoolbox;
 #[cfg(windows)]
 mod ole;
 
@@ -17,7 +20,6 @@ use ironrdp_core::WriteBuf;
 use ironrdp_displaycontrol::client::DisplayControlClient;
 use ironrdp_displaycontrol::pdu::MonitorLayoutEntry;
 use ironrdp_dvc::DrdynvcClient;
-use ironrdp_egfx::client::{GraphicsPipelineClient, GraphicsPipelineHandler};
 use ironrdp_graphics::image_processing::PixelFormat;
 use ironrdp_input::{Database, MouseButton, MousePosition, Operation, Scancode, WheelRotations};
 use ironrdp_pdu::gcc::{self, KeyboardType};
@@ -115,12 +117,6 @@ impl ironrdp_tokio::NetworkClient for NoKerberos {
         Err(connector::general_err!("Kerberos KDC access is not supported; use NTLM"))
     }
 }
-
-/// The graphics pipeline's events: none are needed, the session takes its picture.
-/// ponytail: no H.264 decoder, so the server sends planar, ClearCodec and RemoteFX instead;
-/// AVC would need Cisco's OpenH264 library and its licence terms.
-struct Gfx;
-impl GraphicsPipelineHandler for Gfx {}
 
 /// What to sign in with, from `ToHelper::Connect`.
 #[derive(Clone)]
@@ -330,7 +326,7 @@ async fn connect(
     cfg.autologon |= hop.is_some_and(|h| h.guid.is_some());
     let mut dynamic = DrdynvcClient::new()
         .with_dynamic_channel(DisplayControlClient::new(|_| Ok(Vec::new())))
-        .with_dynamic_channel(GraphicsPipelineClient::new(Box::new(Gfx), None));
+        .with_dynamic_channel(h264::channel());
     // Sound played here: its channels, static (xrdp, older Windows) and dynamic (Windows 8 on).
     let playback = (*sound == 0).then(sound::Playback::new);
     if let Some(p) = &playback {
@@ -804,6 +800,8 @@ fn config(user: String, password: String, domain: String, width: u16, height: u1
             lossy_compression: remotefx,
             color_depth,
             codecs: client_codecs_capabilities(if remotefx { &[] } else { &["remotefx:off"] }).expect("codec list"),
+            // Only servers without the graphics pipeline would use them, and the session must then draw them.
+            drawing_orders: false,
         }),
         client_build: 0,
         client_name: "xtermium".into(),
