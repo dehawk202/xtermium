@@ -470,7 +470,7 @@ impl Default for Settings {
             automation_port: 8721,
             automation_network: false,
             automation_token: String::new(),
-            agent_rule: crate::config::AgentRule::Allow,
+            agent_rule: crate::config::AgentRule::Ask,
             agent_log: true,
             sync: false,
             sync_token: String::new(),

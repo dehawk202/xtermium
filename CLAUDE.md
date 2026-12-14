@@ -213,7 +213,7 @@ description) and `call()`, a CLI word in `cli.rs` (`USAGE`, `COMMANDS`, `parse`,
 test), the list sentence in Settings › MCP, and its entry on the wiki's AI agents page. Tools never reveal
 passwords; AI-agent sessions/tabs are invisible to automation. Every call passes
 `agent_guard::check` in `automation::call` (after `unlocked()`): the session's rule for assistants
-(`Session::agent_rule`, default `Settings::agent_rule`: allow, ask, read), the strictest of every
+(`Session::agent_rule`, default `Settings::agent_rule`, Ask out of the box: allow, ask, read), the strictest of every
 saved session that reaches the same host and port, and the question to the person
 (`AgentAsk.svelte`). So a new tool is listed as reading (`READ_ONLY`) or acting
 (`agent_guard::ACTING`, with words in api.ts `AGENT_DOES`), says what it works on in

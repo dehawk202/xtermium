@@ -1860,7 +1860,7 @@ mod tests {
         let mut s: crate::Settings = toml::from_str("agent_rule = \"\"").unwrap();
         s.sanitize();
         assert_eq!(s.agent_rule, AgentRule::Read);
-        assert_eq!(toml::from_str::<crate::Settings>("").unwrap().agent_rule, AgentRule::Allow, "settings from before it");
+        assert_eq!(toml::from_str::<crate::Settings>("").unwrap().agent_rule, AgentRule::Ask, "settings from before it");
     }
 
     /// Bringing another workspace's sessions in never loosens a rule, and a clone keeps them.

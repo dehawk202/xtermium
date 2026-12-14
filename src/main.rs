@@ -941,7 +941,7 @@ fn replace_all(app: State<App>, window: tauri::Window, text: &str) -> Res<()> {
     {
         let mine = app.settings.lock().unwrap();
         keep_device(&mut settings, &mine);
-        // A backup from before there were rules says "Allow": it doesn't loosen what's set here.
+        // A backup never loosens what's set here.
         settings.agent_rule = settings.agent_rule.max(mine.agent_rule);
     }
     store.sanitize();
