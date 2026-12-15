@@ -112,6 +112,13 @@ The macOS build is signed and notarized (since v0.10.0), but nobody has run thes
   speakers on 2026-12-14: whole with ordinary video, a few short gaps with the heaviest.
 - The shared clipboard on macOS and Linux (text and pictures both ways, files to the desktop),
   and files from the desktop pasted in Explorer on Windows with the current helper.
+- The shared clipboard and dropped files against a real Windows host (since 2026-12-15). Seen
+  against xrdp 0.9.24 (Thunar) and GNOME 50 (Nautilus), from Windows: files and folders dropped
+  where they were dropped, in split panes and in a tab's own window; another tab's copied files
+  pasted. Still to see on Windows: the Ctrl+click and Ctrl+V landing in Explorer and on the
+  desktop, a paste that goes on while the clipboard here changes (rdpclip's locks), PNG
+  pictures from Office or Chrome, files copied in one Windows desktop pasted in another or in
+  Explorer here, and Outlook attachments pasted on a desktop.
 - The Windows shortcuts on the desktop (Win+E, Alt+Tab, Alt+F4) with a key remapper running,
   and in a tab moved to a window of its own.
 - The system's shortcuts on the desktop from Linux and macOS (rdp.rs `grab`). Seen on Linux on

@@ -5,6 +5,7 @@
   import { _ } from "./i18n.svelte";
   import { onDestroy, onMount } from "svelte";
   import { Channel, invoke } from "@tauri-apps/api/core";
+  import { getCurrentWebview } from "@tauri-apps/api/webview";
   import { bytes, COOP_MSG_JPEG, type Meta, type Session } from "./api";
   import { throttle } from "./coop";
   import CoopCursors from "./CoopCursors.svelte";
@@ -107,6 +108,8 @@
     if (b[0] === 2) {
       size = [u16(1), u16(3)];
       locks = ""; // a new connection: its lock keys are whatever the desktop had
+      // A new connection with the keyboard here: right-click › Paste on it finds this computer's clipboard.
+      if (focused) clip();
       screen.size(...size);
       showPointer();
       // A viewer who joins mid-stream may never get the status that says the desktop is up.
@@ -243,7 +246,7 @@
   }
 
   /** Pointer position in remote desktop pixels. */
-  function remote(e: MouseEvent): { x: number; y: number } {
+  function remote(e: { clientX: number; clientY: number }): { x: number; y: number } {
     const r = canvas.getBoundingClientRect();
     const [w, h] = size ?? [1, 1];
     const scale = Math.min(r.width / w, r.height / h);
@@ -364,6 +367,29 @@
     send({ t: "wheel", dx: e.deltaX * scale, dy: -e.deltaY * scale });
   }
 
+  /** Files are dragged over the desktop and may be dropped there (or, "off", not: the setting says no). */
+  let dragging = $state<"" | "on" | "off">("");
+  // Files dragged from the file manager onto the desktop are pasted where they're dropped: offered as
+  // the shared clipboard, then a Ctrl+click there and Ctrl+V (src/rdp.rs `drop_files`). With several
+  // views on screen (and the file panel beside them) the one under the pointer takes the drop.
+  // Not a Co-op guest's (the owner's desktop takes no files from a guest), nor VNC's.
+  const unlistenDrop = getCurrentWebview().onDragDropEvent((e) => {
+    const p = e.payload;
+    const r = box.getBoundingClientRect();
+    const [x, y] = "position" in p ? [p.position.x / devicePixelRatio, p.position.y / devicePixelRatio] : [-1, -1];
+    const over = x >= r.left && x < r.right && y >= r.top && y < r.bottom && !!size && !closed && !peer && session.kind.type === "rdp" && !dialogTakesKeys();
+    const may = ((app.settings?.rdp_clipboard ?? 3) & 1) !== 0;
+    dragging = over && (p.type === "enter" || p.type === "over") ? (may ? "on" : "off") : "";
+    if (p.type !== "drop" || !over || !p.paths.length) return;
+    const off = _("Turn on Settings › Defaults › Remote desktop › Shared clipboard, To the desktop, to drop files on a desktop.");
+    if (!may) return void (app.status = off);
+    const to = id;
+    const at = remote({ clientX: x, clientY: y });
+    // The backend checks the setting too (the one place every way in passes).
+    const failed = (e: unknown) => (app.status = String(e).includes("Shared clipboard") ? off : _("The desktop didn't take the files. Drop them on a folder's window or on the desktop."));
+    queue = queue.then(() => invoke("rdp_drop", { id: to, ...at, paths: p.paths }).catch(failed));
+  });
+
   function reconnect() {
     if (!peer) invoke("close_tab", { id });
     id = 0;
@@ -407,6 +433,7 @@
     observer.disconnect();
     clearTimeout(resizeTimer);
     screen?.drop();
+    unlistenDrop.then((f) => f());
     if (id && !released && !peer) invoke("close_tab", { id });
     if (peer && channel) invoke("coop_close_remote", { ringTab: peer, channel }).catch(() => {});
   });
@@ -427,7 +454,7 @@
   <canvas
     bind:this={canvas}
     class:hidden={!size}
-    onpointerdown={(e) => (box.focus(), canvas.setPointerCapture(e.pointerId), sync(e), clicking(e), send({ t: "button", button: e.button, down: true, ...remote(e) }))}
+    onpointerdown={(e) => (box.focus(), canvas.setPointerCapture(e.pointerId), sync(e), clicking(e), e.button === 2 && clip(), send({ t: "button", button: e.button, down: true, ...remote(e) }))}
     onpointerup={(e) => send({ t: "button", button: e.button, down: false, ...remote(e) })}
     onpointermove={(e) => {
       if (!move) requestAnimationFrame(() => move && (send({ t: "move", ...remote(move) }), (move = null)));
@@ -438,6 +465,11 @@
     onwheel={wheel}
   ></canvas>
   {#if ringTab && canvas}<CoopCursors tab={ringTab} at={pixelAt} />{/if}
+  {#if dragging}
+    <div class="dropping" class:off={dragging === "off"} role="status">
+      <span>{dragging === "on" ? _("Drop to paste here on the desktop") : _("The shared clipboard doesn't let files go to the desktop")}</span>
+    </div>
+  {/if}
   {#if status}
     <div class="status" class:over={size}>
       {#if !closed}<Icon name="loader-alt" size={32} spin />{/if}
@@ -556,6 +588,29 @@
   }
   .insecure ~ .control {
     top: calc(8px + var(--bar) + 8px);
+  }
+  /* Files dragged over the desktop: the drop target's amber edge and what a drop does. */
+  .dropping {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: flex-end;
+    justify-content: center;
+    padding: 21px;
+    outline: 1px solid var(--gold);
+    outline-offset: -2px;
+    pointer-events: none;
+  }
+  .dropping.off {
+    outline-color: var(--warn);
+  }
+  .dropping span {
+    padding: 5px 8px;
+    color: var(--fg);
+    background: rgba(var(--panel-rgb), var(--float-alpha));
+    border: 1px solid var(--line);
+    border-radius: var(--r-menu);
+    box-shadow: var(--shadow-float);
   }
   /* Over the last picture (reconnecting, or the connection ended): dimmed so the words read. */
   .over {

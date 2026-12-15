@@ -1854,6 +1854,23 @@ pub(crate) fn desktop_input(handle: &AppHandle, id: u32, ev: rdp::Input) {
     }
 }
 
+/// Files and folders dropped on RDP tab `id`'s desktop at (`x`, `y`), in desktop pixels: pasted
+/// there (rdp.rs `drop_files`). Its own command, not an `rdp::Input`: input also comes from Co-op
+/// guests and broadcast, and neither may hand the desktop this computer's files.
+#[tauri::command]
+async fn rdp_drop(handle: AppHandle, id: u32, x: u16, y: u16, paths: Vec<String>) -> Res<()> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let app = handle.state::<App>();
+        let wait = match app.tabs.lock().unwrap().get(&id) {
+            Some(Tab::Rdp(t)) => t.drop_files(x, y, paths)?,
+            _ => return Err("no such RDP tab".to_string()),
+        };
+        wait()
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 /// The window took a frame of RDP tab `id`: the next may come (rdp_proto.rs `ToHelper::Drawn`).
 /// Async so the acknowledgement doesn't wait behind the main thread.
 #[tauri::command]
@@ -2259,6 +2276,7 @@ fn main() {
             term_scroll,
             set_broadcast,
             rdp_input,
+            rdp_drop,
             rdp_drawn,
             rdp::desktop_keys,
             automation_opened,

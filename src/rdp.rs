@@ -99,18 +99,105 @@ const MAX_TEXT: usize = 16 << 20;
 /// Nor a picture bigger than this (`clip::MAX_IMAGE`): 4K screenshots pass, 8K ones don't.
 const MAX_IMAGE: usize = 60 << 20;
 
-/// A clipboard's content as it crossed: the last one each way, so neither side gets back what
-/// it already has (the desktop's text put here isn't offered to it again).
+/// A clipboard's content as it crossed, so neither side gets back what it already has (the
+/// desktop's text put here isn't offered to it again).
 #[derive(PartialEq)]
 enum Clipped {
     Text(String),
     Files(Vec<String>),
     /// A picture, by a hash of its pixels.
     Image(u64),
+    /// Files another program hands out (Windows; `ToHelper::ClipVirtual`): never alike, as
+    /// nothing tells two such copies apart.
+    Virtual,
+}
+
+/// What crossed the clipboard last, and what the desktop holds.
+#[derive(Default)]
+struct Crossed {
+    /// The content that crossed last, either way.
+    last: Option<Clipped>,
+    /// This computer's clipboard as last looked at, by its sequence number (where the system
+    /// keeps one): unchanged, there is nothing to offer.
+    seen: Option<u32>,
+    /// The desktop holds what this computer offered it (not its own copy).
+    offered: bool,
+    /// Files were dropped on the desktop then: for a while the clipboard isn't offered over them.
+    dropped: Option<std::time::Instant>,
+}
+
+impl Crossed {
+    /// Whether this computer's clipboard may hold something to offer (its sequence number is now
+    /// `seen`).
+    fn changed(&self, seen: Option<u32>) -> bool {
+        !self.dropped.is_some_and(|t| t.elapsed() < DROP_HUSH) && (seen.is_none() || seen != self.seen)
+    }
+
+    /// What to offer the desktop of what the clipboard holds `now`, noted as offered.
+    fn offer(&mut self, seen: Option<u32>, now: Option<(Clipped, ToHelper)>) -> Option<ToHelper> {
+        match now {
+            Some((now, _)) if now != Clipped::Virtual && self.last.as_ref() == Some(&now) => {
+                self.seen = seen;
+                None
+            }
+            Some((now, m)) => {
+                *self = Crossed { last: Some(now).filter(|n| *n != Clipped::Virtual), seen, offered: true, dropped: None };
+                Some(m)
+            }
+            // Emptied (a password manager clears what it copied), or nothing that can cross: the
+            // desktop mustn't keep pasting what was offered before. Only where a sequence number
+            // says the clipboard changed: elsewhere it may just have been busy.
+            None if seen.is_some() && self.offered => {
+                *self = Crossed { seen, ..Crossed::default() };
+                Some(ToHelper::ClipText(String::new()))
+            }
+            None => None,
+        }
+    }
+
+    /// The desktop copied something: it holds its own clipboard now.
+    fn desktop_copied(&mut self, seen: Option<u32>) {
+        // What is on the clipboard here is offered again at the next chance, even if it crossed
+        // before (copied here again after the desktop's copy, it's wanted there). Without a
+        // sequence number that can't be told from the clipboard not changing at all.
+        if seen.is_some() {
+            *self = Crossed { seen, ..Crossed::default() };
+        }
+        self.offered = false;
+    }
+}
+
+/// After a drop the desktop asks for the files' list; this computer's clipboard offered over it
+/// before then would be pasted instead.
+const DROP_HUSH: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// This computer's clipboard's sequence number: it changes with each copy, ours too. None where
+/// the system keeps none (or won't say).
+fn sequence() -> Option<u32> {
+    // SAFETY: a plain query.
+    #[cfg(windows)]
+    let n = unsafe { windows::Win32::System::DataExchange::GetClipboardSequenceNumber() };
+    #[cfg(not(windows))]
+    let n = 0;
+    (n != 0).then_some(n)
+}
+
+/// Whether the clipboard holds files another program hands out itself, as mail attachments or
+/// another desktop's copied files are (FileGroupDescriptorW, Windows).
+fn virtual_files() -> bool {
+    #[cfg(windows)]
+    use windows::Win32::System::DataExchange::{IsClipboardFormatAvailable, RegisterClipboardFormatW};
+    // SAFETY: plain calls; the same name always gives the same number.
+    #[cfg(windows)]
+    let found = unsafe { IsClipboardFormatAvailable(RegisterClipboardFormatW(windows::core::w!("FileGroupDescriptorW"))).is_ok() };
+    #[cfg(not(windows))]
+    let found = false;
+    found
 }
 
 /// What this computer's clipboard holds now: files (as Explorer copies them), else text, else a
-/// picture (a screenshot from Win+Shift+S, say); with the message that offers it to the desktop.
+/// picture (a screenshot from Win+Shift+S, say), else files another program hands out; with the
+/// message that offers it to the desktop.
 fn clipboard_now() -> Option<(Clipped, ToHelper)> {
     let files = crate::term::clipboard(|c| c.get().file_list()).filter(|f| !f.is_empty());
     if let Some(f) = files {
@@ -120,8 +207,39 @@ fn clipboard_now() -> Option<(Clipped, ToHelper)> {
     if let Some(t) = crate::term::clipboard(|c| c.get_text()).filter(|t| !t.is_empty() && t.len() <= MAX_TEXT) {
         return Some((Clipped::Text(t.clone()), ToHelper::ClipText(t)));
     }
-    let img = crate::term::clipboard(|c| c.get_image()).filter(|i| i.bytes.len() <= MAX_IMAGE && i.bytes.len() == i.width * i.height * 4)?;
-    Some((Clipped::Image(hash(&img.bytes)), ToHelper::ClipImage(to_dib(img.width, img.height, &img.bytes))))
+    let img = crate::term::clipboard(|c| c.get_image()).filter(|i| i.bytes.len() <= MAX_IMAGE && i.bytes.len() == i.width * i.height * 4);
+    if let Some(i) = img {
+        let png = to_png(i.width, i.height, &i.bytes);
+        return Some((Clipped::Image(hash(&i.bytes)), ToHelper::ClipImage { dib: to_dib(i.width, i.height, &i.bytes), png }));
+    }
+    virtual_files().then_some((Clipped::Virtual, ToHelper::ClipVirtual))
+}
+
+/// RGBA pixels as a PNG file ("" if that fails): the desktop's programs that take pictures with
+/// transparency (and GNOME's, which take nothing else) paste it.
+fn to_png(w: usize, h: usize, rgba: &[u8]) -> Vec<u8> {
+    use image::ImageEncoder as _;
+    let mut out = vec![];
+    let enc = image::codecs::png::PngEncoder::new_with_quality(&mut out, image::codecs::png::CompressionType::Fast, Default::default());
+    match enc.write_image(rgba, w as u32, h as u32, image::ExtendedColorType::Rgba8) {
+        Ok(()) => out,
+        Err(_) => vec![],
+    }
+}
+
+/// A picture from the desktop, a PNG file or a CF_DIB, as (width, height, RGBA). A PNG may not
+/// unpack to more than `MAX_IMAGE`.
+fn from_picture(d: &[u8]) -> Option<(usize, usize, Vec<u8>)> {
+    if !d.starts_with(b"\x89PNG") {
+        return from_dib(d);
+    }
+    let mut r = image::ImageReader::with_format(std::io::Cursor::new(d), image::ImageFormat::Png);
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(MAX_IMAGE as u64 * 2);
+    r.limits(limits);
+    let img = r.decode().ok()?.into_rgba8();
+    let (w, h) = (img.width() as usize, img.height() as usize);
+    (w * h * 4 <= MAX_IMAGE).then(|| (w, h, img.into_raw()))
 }
 
 fn hash(b: &[u8]) -> u64 {
@@ -234,8 +352,10 @@ pub struct RdpTab {
     status: Arc<Mutex<Vec<u8>>>,
     /// Terminal Co-op (coop.rs): a second place the messages go, while the tab is shared.
     sink: Arc<Mutex<Option<UnboundedSender<Vec<u8>>>>>,
-    /// The clipboard content that last crossed, either way.
-    clipped: Arc<Mutex<Option<Clipped>>>,
+    /// What crossed the clipboard last.
+    clipped: Arc<Mutex<Crossed>>,
+    /// Where the answer to a drop goes (`drop_files`).
+    dropped: Arc<Mutex<Option<std::sync::mpsc::Sender<bool>>>>,
     /// The last pointer message, sent again to a window the tab moves to.
     pointer: Arc<Mutex<Vec<u8>>>,
 }
@@ -269,12 +389,13 @@ impl RdpTab {
             status: Default::default(),
             sink: Default::default(),
             clipped: Default::default(),
+            dropped: Default::default(),
             pointer: Default::default(),
         };
         let config::Kind::Rdp { host, port, user, .. } = tab.session.kind.clone() else { unreachable!("not RDP") };
         let (stdin, child, login, picture) = (tab.stdin.clone(), tab.child.clone(), tab.login.clone(), tab.picture.clone());
         let (out, last_status, sink, clipped) = (tab.out.clone(), tab.status.clone(), tab.sink.clone(), tab.clipped.clone());
-        let last_pointer = tab.pointer.clone();
+        let (last_pointer, dropped) = (tab.pointer.clone(), tab.dropped.clone());
         std::thread::spawn(move || {
             // A window gone (the tab moving to another) misses messages until `attach` catches it up.
             // A Co-op sink gets a copy of each message; without one nothing is copied.
@@ -408,23 +529,31 @@ impl RdpTab {
                     // come back as ClipText / ClipImage; files go on the clipboard from the
                     // helper, on Windows).
                     FromHelper::ClipOffer { text, files, image } => {
+                        clipped.lock().unwrap().desktop_copied(sequence());
                         if clipboard_allows(FROM_DESKTOP) && (text || image || (files && cfg!(windows))) {
                             send(ToHelper::ClipFetch);
                         }
                     }
                     FromHelper::ClipText(t) => {
                         if clipboard_allows(FROM_DESKTOP) && crate::term::clipboard(|c| c.set_text(t.as_str())).is_some() {
-                            *clipped.lock().unwrap() = Some(Clipped::Text(t));
+                            let mut c = clipped.lock().unwrap();
+                            (c.last, c.seen) = (Some(Clipped::Text(t)), sequence());
                         }
                     }
                     FromHelper::ClipImage(dib) => {
                         if clipboard_allows(FROM_DESKTOP)
-                            && let Some((width, height, px)) = from_dib(&dib)
+                            && let Some((width, height, px)) = from_picture(&dib)
                         {
                             let h = hash(&px);
                             if crate::term::clipboard(|c| c.set_image(arboard::ImageData { width, height, bytes: px.into() })).is_some() {
-                                *clipped.lock().unwrap() = Some(Clipped::Image(h));
+                                let mut c = clipped.lock().unwrap();
+                                (c.last, c.seen) = (Some(Clipped::Image(h)), sequence());
                             }
+                        }
+                    }
+                    FromHelper::Dropped(ok) => {
+                        if let Some(tx) = dropped.lock().unwrap().take() {
+                            let _ = tx.send(ok);
                         }
                     }
                     FromHelper::PointerDefault | FromHelper::PointerHidden | FromHelper::PointerBitmap { .. } => {
@@ -550,16 +679,41 @@ impl RdpTab {
                 if !clipboard_allows(TO_DESKTOP) {
                     return;
                 }
-                let Some((now, m)) = clipboard_now() else { return };
-                let mut last = self.clipped.lock().unwrap();
-                if last.as_ref() == Some(&now) {
-                    return;
-                }
-                if self.send(m) {
-                    *last = Some(now);
+                let mut c = self.clipped.lock().unwrap();
+                let seen = sequence();
+                if c.changed(seen)
+                    && let Some(m) = c.offer(seen, clipboard_now())
+                {
+                    self.send(m);
                 }
             }
         }
+    }
+
+    /// Files and folders dropped on the desktop at (`x`, `y`): pasted there as the desktop's own
+    /// paste does (RDP has no channel for a drop), with a Ctrl+click at that point first. Waits
+    /// for the desktop to take them in what this returns, called without holding the tabs' lock;
+    /// afterwards what the clipboard here holds is offered again.
+    pub fn drop_files(&self, x: u16, y: u16, paths: Vec<String>) -> Result<impl FnOnce() -> Result<(), String> + use<>, String> {
+        if !clipboard_allows(TO_DESKTOP) {
+            return Err("Settings › Defaults › Remote desktop › Shared clipboard doesn't let files go to the desktop.".into());
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        *self.dropped.lock().unwrap() = Some(tx);
+        {
+            // Not offered over the dropped files while they're taken; then offered again.
+            let mut c = self.clipped.lock().unwrap();
+            *c = Crossed { offered: true, dropped: Some(std::time::Instant::now()), ..Crossed::default() };
+        }
+        if !self.send(ToHelper::Drop { x, y, paths }) {
+            return Err("The desktop isn't connected.".into());
+        }
+        let clipped = self.clipped.clone();
+        Ok(move || {
+            let ok = rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap_or(false);
+            clipped.lock().unwrap().dropped = Some(std::time::Instant::now());
+            if ok { Ok(()) } else { Err("The desktop didn't take the files.".into()) }
+        })
     }
 }
 
@@ -1148,8 +1302,33 @@ mod tests {
         p.paint(&[1, 0, 0]); // a cut-off message changes nothing
     }
 
+    /// This computer's clipboard is offered when it changed and isn't what the desktop has;
+    /// copied again after the desktop's own copy, it goes again; emptied, the desktop's copy of it
+    /// goes too, but not the desktop's own.
+    #[test]
+    fn what_is_offered() {
+        use super::{Clipped, Crossed, ToHelper};
+        let text = |t: &str| Some((Clipped::Text(t.into()), ToHelper::ClipText(t.into())));
+        let mut c = Crossed::default();
+        assert!(c.changed(Some(1)));
+        assert_eq!(c.offer(Some(1), text("a")), Some(ToHelper::ClipText("a".into())));
+        assert!(!c.changed(Some(1)), "nothing new");
+        assert_eq!(c.offer(Some(2), text("a")), None, "the same again");
+        c.desktop_copied(Some(2));
+        assert_eq!(c.offer(Some(3), text("a")), Some(ToHelper::ClipText("a".into())), "copied here again");
+        assert_eq!(c.offer(Some(4), None), Some(ToHelper::ClipText(String::new())), "emptied here");
+        c.desktop_copied(Some(5));
+        assert_eq!(c.offer(Some(6), None), None, "the desktop's own copy stays");
+        // Without sequence numbers the content decides.
+        let mut c = Crossed::default();
+        assert!(c.offer(None, text("b")).is_some());
+        c.desktop_copied(None);
+        assert_eq!(c.offer(None, text("b")), None);
+        assert_eq!(c.offer(None, None), None, "maybe busy: nothing is taken away");
+    }
+
     /// Pictures cross the clipboard as CF_DIB and come back as they went; Windows' own forms
-    /// (24-bit with padded rows, top-down, alpha left at 0) read right too.
+    /// (24-bit with padded rows, top-down, alpha left at 0) read right too; PNG files both ways.
     #[test]
     fn clipboard_pictures() {
         // 3x2: red, green, blue / white, black, half-transparent grey.
@@ -1170,6 +1349,11 @@ mod tests {
         let zero = super::to_dib(1, 1, &[7, 8, 9, 0]);
         assert_eq!(super::from_dib(&zero), Some((1, 1, vec![7, 8, 9, 255])));
         assert_eq!(super::from_dib(&dib[..50]), None); // cut short
+
+        let png = super::to_png(3, 2, &rgba);
+        assert_eq!(super::from_picture(&png), Some((3, 2, rgba.to_vec())));
+        assert_eq!(super::from_picture(&dib), Some((3, 2, rgba.to_vec())));
+        assert_eq!(super::from_picture(&png[..30]), None);
     }
 
     /// Big frames go deflated and inflate to the same areas; small ones go as they are.

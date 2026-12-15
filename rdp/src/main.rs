@@ -62,6 +62,14 @@ const PACE: Duration = Duration::from_millis(4);
 /// character per wake-up would be four times slower than `PACE`.
 const BURST: u32 = 4;
 
+/// What is typed or clicked waits this long at most for the desktop to take what the clipboard here
+/// holds: pressed at once, Ctrl+V would paste what was copied before.
+const TAKE: Duration = Duration::from_secs(1);
+/// And a drop this long: a desktop that hasn't taken the files by then gets no click and no paste.
+const TAKE_DROP: Duration = Duration::from_secs(5);
+/// Between a drop's click and its Ctrl+V: the window clicked comes to the front first.
+const FRONT: Duration = Duration::from_millis(250);
+
 /// A connection lost on the network is tried again this many times, after these waits (seconds).
 const RETRY: [u64; 6] = [1, 2, 4, 8, 15, 30];
 
@@ -166,26 +174,32 @@ async fn run(mut rx: mpsc::UnboundedReceiver<ToHelper>) -> Result<String> {
                 msg = rx.recv() => match msg {
                     None | Some(ToHelper::Close) => return Ok("disconnected".into()),
                     Some(ToHelper::Resize { width, height }) => size = (width, height),
-                    Some(m @ (ToHelper::ClipText(_) | ToHelper::ClipFiles(_) | ToHelper::ClipImage(_))) => kit.offer = offered(m),
-                    _ => {} // input for a desktop that isn't there
+                    Some(ToHelper::ClipVirtual) => kit.look(),
+                    Some(ToHelper::Drop { .. }) => send(&FromHelper::Dropped(false))?,
+                    Some(m) => _ = take_offer(m, &kit),
                 },
-                // A paste here of the lost connection's files: it can't be read any more.
-                Some(r) = kit.reads.recv() => {
-                    let _ = r.reply.send(None);
-                }
+                Some(e) = kit.events.recv() => match e {
+                    // A paste here of the lost connection's files: it can't be read any more.
+                    clip::Event::Read(r) => _ = r.reply.send(None),
+                    clip::Event::Found(Some((id, files))) => kit.set(clip::Offer::Virtual(id, files)),
+                    _ => {}
+                },
             }
         }
     }
 }
 
-/// What this side's clipboard offers, from `ToHelper::ClipText`, `ClipFiles` or `ClipImage`.
-fn offered(m: ToHelper) -> clip::Offer {
-    match m {
-        ToHelper::ClipText(t) if t.len() <= clip::MAX_TEXT => clip::Offer::Text(t),
+/// Notes what this side's clipboard offers from now on, if that's what `m` says (else it's input,
+/// given back).
+fn take_offer(m: ToHelper, kit: &clip::Kit) -> Option<ToHelper> {
+    kit.set(match m {
+        ToHelper::ClipText(t) if !t.is_empty() && t.len() <= clip::MAX_TEXT => clip::Offer::Text(t),
         ToHelper::ClipFiles(f) => clip::Offer::Files(f.into_iter().map(Into::into).collect()),
-        ToHelper::ClipImage(dib) if dib.len() <= clip::MAX_IMAGE => clip::Offer::Image(dib),
-        _ => clip::Offer::Nothing,
-    }
+        ToHelper::ClipImage { dib, png } if dib.len().max(png.len()) <= clip::MAX_IMAGE => clip::Offer::Image { dib, png },
+        ToHelper::ClipText(_) | ToHelper::ClipImage { .. } => clip::Offer::Nothing,
+        m => return Some(m),
+    });
+    None
 }
 
 /// The network failed (as opposed to the server or the login saying no).
@@ -377,8 +391,9 @@ async fn connect(
                 match rx.recv().await {
                     Some(ToHelper::Trust(true)) => break,
                     Some(ToHelper::Trust(false)) | None | Some(ToHelper::Close) => return Ok(Next::Done("certificate rejected".into())),
-                    Some(m @ (ToHelper::ClipText(_) | ToHelper::ClipFiles(_) | ToHelper::ClipImage(_))) => kit.offer = offered(m),
-                    _ => {}
+                    Some(ToHelper::ClipVirtual) => kit.look(),
+                    Some(ToHelper::Drop { .. }) => send(&FromHelper::Dropped(false))?,
+                    Some(m) => _ = take_offer(m, kit),
                 }
             }
             *trusted = Some(server_key.clone());
@@ -431,9 +446,11 @@ async fn connect(
     .build();
     let mut input = Database::new();
     // Input waiting its turn behind typed text, which goes at `PACE`; and when the next
-    // character may go.
-    let mut queue: VecDeque<ToHelper> = VecDeque::new();
+    // character may go (or what follows a drop's click).
+    let mut queue: VecDeque<Step> = VecDeque::new();
     let mut next_char = Instant::now();
+    // The desktop was just told of a new clipboard: the queue waits for its answer, until then.
+    let mut held: Option<Instant> = None;
     // Changed areas not sent yet, and when they go.
     let mut dirty: Vec<InclusiveRectangle> = vec![];
     let mut due = Instant::now();
@@ -441,7 +458,7 @@ async fn connect(
     let mut credits = IN_FLIGHT;
     let mut sent = Instant::now();
     // The clipboard lets go of the desktop's copies nobody reads any more (`clip::tick`).
-    let mut tick = tokio::time::interval(Duration::from_secs(5));
+    let mut tick = tokio::time::interval(Duration::from_secs(1));
 
     loop {
         let outputs = tokio::select! {
@@ -462,15 +479,43 @@ async fn connect(
                 sent = Instant::now();
                 continue;
             }
-            _ = sleep_until(next_char), if !queue.is_empty() => {
+            _ = sleep_until(held.unwrap_or(next_char).max(next_char)), if !queue.is_empty() => {
+                // A desktop that didn't take the dropped files mustn't paste something else.
+                if held.take().is_some()
+                    && let Some(i) = queue.iter().position(|s| matches!(s, Step::Drop { .. }))
+                {
+                    let ok = clip::taken(&mut stage);
+                    send(&FromHelper::Dropped(ok))?;
+                    if !ok {
+                        queue.remove(i);
+                    }
+                }
                 let ev = drain(&mut queue, &mut input, &mut next_char, Instant::now());
                 if ev.is_empty() {
                     continue;
                 }
                 stage.process_fastpath_input(&mut image, &ev)?
             }
-            Some(r) = kit.reads.recv() => {
-                for f in clip::read(&mut stage, r) {
+            Some(e) = kit.events.recv() => {
+                let out = if let clip::Event::Found(found) = e {
+                    let told = match found {
+                        Some((id, files)) => {
+                            kit.set(clip::Offer::Virtual(id, files));
+                            clip::offer(&mut stage)
+                        }
+                        None => vec![],
+                    };
+                    if !told.is_empty() {
+                        held = Some(Instant::now() + TAKE);
+                    } else if !queue.iter().any(|s| matches!(s, Step::Drop { .. })) {
+                        // Nothing to offer: what waited for the look goes now.
+                        held = held.map(|_| Instant::now());
+                    }
+                    told
+                } else {
+                    clip::event(&mut stage, e)
+                };
+                for f in out {
                     framed.write_all(&f).await?;
                 }
                 continue;
@@ -507,11 +552,23 @@ async fn connect(
                     credits = (credits + 1).min(IN_FLIGHT);
                     continue;
                 }
-                Some(m @ (ToHelper::ClipText(_) | ToHelper::ClipFiles(_) | ToHelper::ClipImage(_))) => {
-                    kit.offer = offered(m);
-                    for f in clip::offer(&mut stage, kit.offer.clone()) {
+                Some(ToHelper::ClipVirtual) => {
+                    kit.look();
+                    held = Some(Instant::now() + TAKE);
+                    continue;
+                }
+                Some(ToHelper::Drop { x, y, paths }) => {
+                    kit.set(clip::Offer::Files(paths.into_iter().map(Into::into).collect()));
+                    let told = clip::drop(&mut stage);
+                    if told.is_empty() {
+                        send(&FromHelper::Dropped(false))?;
+                        continue;
+                    }
+                    for f in told {
                         framed.write_all(&f).await?;
                     }
+                    queue.push_back(Step::Drop { x, y });
+                    held = Some(Instant::now() + TAKE_DROP);
                     continue;
                 }
                 Some(ToHelper::ClipFetch) => {
@@ -521,7 +578,20 @@ async fn connect(
                     continue;
                 }
                 Some(m) => {
-                    queue.push_back(m);
+                    let Some(m) = take_offer(m, kit) else {
+                        let told = clip::offer(&mut stage);
+                        if !told.is_empty() {
+                            held = Some(Instant::now() + TAKE);
+                        }
+                        for f in told {
+                            framed.write_all(&f).await?;
+                        }
+                        continue;
+                    };
+                    queue.push_back(Step::Input(m));
+                    if held.is_some() {
+                        continue;
+                    }
                     let ev = drain(&mut queue, &mut input, &mut next_char, Instant::now());
                     // Nothing changed (a release of a key that isn't down): nothing to send.
                     if ev.is_empty() {
@@ -601,23 +671,63 @@ async fn connect(
         for f in clip::flush(&mut stage) {
             framed.write_all(&f).await?;
         }
+        if held.is_some() && clip::answered(&mut stage) {
+            held = Some(Instant::now());
+        }
     }
+}
+
+/// What waits in the input queue.
+enum Step {
+    Input(ToHelper),
+    /// Paste the files the desktop just took where they were dropped.
+    Drop { x: u16, y: u16 },
+    /// Hold what comes after for `FRONT` from when it's reached.
+    Wait(Option<Instant>),
+}
+
+/// A drop as a desktop knows it: a click where it was made, then Ctrl+V. Ctrl is down for the click
+/// too: file managers then select what is under the pointer, and open nothing even when they are
+/// set to open on one click. Whatever is held here (Shift, say, or a Windows key) is let go first.
+fn paste_at(x: u16, y: u16) -> [Step; 9] {
+    const CTRL: u16 = 0x1D;
+    const V: u16 = 0x2F;
+    let key = |scancode, pressed| Step::Input(ToHelper::Key { scancode, pressed });
+    let button = |pressed| Step::Input(ToHelper::MouseButton { button: 0, pressed });
+    let at = Step::Input(ToHelper::MouseMove { x, y });
+    [Step::Input(ToHelper::ReleaseAll), at, key(CTRL, true), button(true), button(false), Step::Wait(None), key(V, true), key(V, false), key(CTRL, false)]
 }
 
 /// The input at the front of the queue that may go `now`: everything up to the next typed
 /// character, and that character too if its turn has come. Order is kept: an Enter after a line
 /// of text goes after the line.
-fn drain(queue: &mut VecDeque<ToHelper>, db: &mut Database, next_char: &mut Instant, now: Instant) -> Vec<FastPathInputEvent> {
+fn drain(queue: &mut VecDeque<Step>, db: &mut Database, next_char: &mut Instant, now: Instant) -> Vec<FastPathInputEvent> {
     let mut ev = vec![];
-    while let Some(m) = queue.front() {
-        if matches!(m, ToHelper::Unicode(_)) {
-            if now < *next_char {
-                break;
+    loop {
+        match queue.front_mut() {
+            None => break,
+            Some(Step::Wait(until)) => {
+                let until = *until.get_or_insert(now + FRONT);
+                if now < until {
+                    *next_char = (*next_char).max(until);
+                    break;
+                }
+                queue.pop_front();
             }
-            *next_char = (*next_char).max(now - PACE * BURST) + PACE;
+            Some(Step::Input(ToHelper::Unicode(_))) if now < *next_char => break,
+            Some(Step::Drop { x, y }) => {
+                let steps = paste_at(*x, *y);
+                queue.pop_front();
+                steps.into_iter().rev().for_each(|s| queue.push_front(s));
+            }
+            Some(Step::Input(_)) => {
+                let Some(Step::Input(m)) = queue.pop_front() else { unreachable!("front was input") };
+                if matches!(m, ToHelper::Unicode(_)) {
+                    *next_char = (*next_char).max(now - PACE * BURST) + PACE;
+                }
+                ev.extend(events(db, m));
+            }
         }
-        let m = queue.pop_front().expect("front was there");
-        ev.extend(events(db, m));
     }
     ev
 }
@@ -673,7 +783,9 @@ fn events(db: &mut Database, m: ToHelper) -> Vec<FastPathInputEvent> {
         | ToHelper::Resize { .. }
         | ToHelper::ClipText(_)
         | ToHelper::ClipFiles(_)
-        | ToHelper::ClipImage(_)
+        | ToHelper::ClipImage { .. }
+        | ToHelper::ClipVirtual
+        | ToHelper::Drop { .. }
         | ToHelper::ClipFetch
         | ToHelper::Drawn => return vec![],
     };
@@ -939,17 +1051,37 @@ mod tests {
         assert_eq!(full.share_id, 0xAABB_CCDD);
     }
 
+    /// A drop is a Ctrl+click where it was made, then, once the window there is in front, V and the
+    /// release of Ctrl; input after it waits its turn.
+    #[test]
+    fn a_drop_clicks_then_pastes() {
+        use super::{Database, FRONT, Step, ToHelper, drain};
+        use ironrdp_pdu::input::fast_path::FastPathInputEvent as E;
+        use tokio::time::Instant;
+        let mut db = Database::new();
+        let t0 = Instant::now();
+        let mut next = t0;
+        let mut q: std::collections::VecDeque<Step> = [Step::Drop { x: 10, y: 20 }, Step::Input(ToHelper::Unicode('z'))].into();
+        let first = drain(&mut q, &mut db, &mut next, t0);
+        assert!(matches!(first[..], [E::MouseEvent(_), E::KeyboardEvent(_, 0x1D), E::MouseEvent(_), E::MouseEvent(_)]), "{first:?}");
+        assert_eq!(next, t0 + FRONT);
+        assert!(drain(&mut q, &mut db, &mut next, t0 + FRONT / 2).is_empty(), "the window comes to the front first");
+        let rest = drain(&mut q, &mut db, &mut next, t0 + FRONT);
+        assert!(matches!(rest[..], [E::KeyboardEvent(_, 0x2F), E::KeyboardEvent(_, 0x2F), E::KeyboardEvent(_, 0x1D), E::UnicodeKeyboardEvent(..), E::UnicodeKeyboardEvent(..)]), "{rest:?}");
+        assert!(q.is_empty());
+    }
+
     /// Typed text goes one character per `PACE`, and input after it waits its turn.
     #[test]
     fn typed_text_is_paced_in_order() {
-        use super::{Database, PACE, ToHelper, drain};
+        use super::{Database, PACE, Step, ToHelper, drain};
         use tokio::time::Instant;
         let mut db = Database::new();
         let t0 = Instant::now();
         let mut next = t0;
         let enter = |pressed| ToHelper::Key { scancode: 0x1C, pressed };
-        let mut q: std::collections::VecDeque<ToHelper> =
-            [ToHelper::Unicode('a'), ToHelper::Unicode('b'), enter(true), enter(false)].into();
+        let mut q: std::collections::VecDeque<Step> =
+            [ToHelper::Unicode('a'), ToHelper::Unicode('b'), enter(true), enter(false)].map(Step::Input).into();
         assert_eq!(drain(&mut q, &mut db, &mut next, t0).len(), 2, "a goes (press, release), b waits");
         assert_eq!((q.len(), next), (3, t0 + PACE));
         assert!(drain(&mut q, &mut db, &mut next, t0).is_empty(), "not b's turn yet");
@@ -957,7 +1089,7 @@ mod tests {
         assert!(q.is_empty());
 
         // A late wake-up catches up, a few characters at once and no more.
-        q.extend("abcdefghij".chars().map(ToHelper::Unicode));
+        q.extend("abcdefghij".chars().map(|c| Step::Input(ToHelper::Unicode(c))));
         let late = t0 + PACE * 100;
         assert_eq!(drain(&mut q, &mut db, &mut next, late).len(), 2 * 5, "five characters");
         assert_eq!(q.len(), 5);
