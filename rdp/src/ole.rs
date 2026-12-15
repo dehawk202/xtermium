@@ -5,25 +5,31 @@
 //!
 //! The object lives on a thread of its own (OLE wants a single-threaded apartment that pumps
 //! messages); Explorer's calls arrive there, and a read waits for the session to bring the bytes.
+//!
+//! The same thread reads such objects other programs put on the clipboard (`look`, `part`): files
+//! copied on another desktop, in another tab, or a mail's attachments, for this one to paste.
 
-use crate::clip::{Read, RemoteFile};
+use crate::clip::{Event, Read, RemoteFile};
+use ironrdp_cliprdr::pdu::{ClipboardFileAttributes, FileContentsFlags, FileContentsRequest, FileContentsResponse, FileDescriptor};
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::mpsc;
 use std::time::Duration;
 use tokio::sync::mpsc::UnboundedSender;
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Com::*;
-use windows::Win32::System::DataExchange::RegisterClipboardFormatW;
-use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
-use windows::Win32::System::Ole::{DROPEFFECT_COPY, OleInitialize, OleSetClipboard};
+use windows::Win32::System::DataExchange::{GetClipboardOwner, RegisterClipboardFormatW};
+use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock};
+use windows::Win32::System::Ole::{
+    DROPEFFECT_COPY, OleGetClipboard, OleInitialize, OleSetClipboard, ReleaseStgMedium,
+};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Shell::{
     FD_ATTRIBUTES, FD_FILESIZE, FD_PROGRESSUI, FD_WRITESTIME, FILEDESCRIPTORW, SHCreateStdEnumFmtEtc,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetMessageW, MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, TranslateMessage, WM_APP,
+    DispatchMessageW, GetMessageW, GetWindowThreadProcessId, MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, TranslateMessage, WM_APP,
 };
 use windows::core::{BOOL, Error, HRESULT, Ref, Result, implement, w};
 
@@ -37,22 +43,33 @@ const UNKNOWN: u64 = u64::MAX;
 const DIRECTORY: u32 = 0x10;
 const NORMAL: u32 = 0x80;
 
-/// The next file list to put on the clipboard, with its number (`clip::Read::list`).
-type Next = Arc<Mutex<Option<(u32, Vec<RemoteFile>)>>>;
+/// Files taken from other programs that can still be read: the last few copies, as a paste under way
+/// goes on reading the one it began with.
+const KEPT: usize = 4;
+
+/// What the clipboard thread is asked for.
+enum Job {
+    /// Put the desktop's files on the clipboard, under this number (`clip::Read::list`).
+    Offer(u32, Vec<RemoteFile>),
+    /// See what another program has there.
+    Look,
+    /// Read part of one of its files.
+    Part(u32, FileContentsRequest),
+}
 
 /// The clipboard thread: `offer` puts a desktop's files on the clipboard.
 #[derive(Clone, Debug)]
 pub struct Ole {
     thread: u32,
-    next: Next,
+    jobs: mpsc::Sender<Job>,
 }
 
 impl Ole {
-    /// Starts the thread; reads of the files it offers go to `reads`. None if OLE won't start.
-    pub fn start(reads: UnboundedSender<Read>) -> Option<Self> {
-        let next = Next::default();
+    /// Starts the thread; reads of the files it offers, and what it finds, go to `events`. None if
+    /// OLE won't start.
+    pub fn start(events: UnboundedSender<Event>) -> Option<Self> {
+        let (jobs, todo) = mpsc::channel();
         let (tx, rx) = mpsc::channel();
-        let slot = next.clone();
         std::thread::spawn(move || {
             // SAFETY: this thread's own apartment and message queue; the loop below pumps it.
             unsafe {
@@ -60,15 +77,39 @@ impl Ole {
                     return;
                 }
                 let mut msg = MSG::default();
-                // Makes the queue, so `offer`'s posts aren't lost.
+                // Makes the queue, so `ask`'s posts aren't lost.
                 let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
                 let _ = tx.send(GetCurrentThreadId());
                 let formats = Formats::get();
+                // What was taken from other programs.
+                let mut theirs: Vec<Theirs> = vec![];
+                let mut number = 0;
                 while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
                     if msg.message == WM_APP && msg.hwnd.is_invalid() {
-                        if let Some((list, files)) = slot.lock().unwrap().take() {
-                            let obj: IDataObject = Files { list, files, formats, reads: reads.clone() }.into();
-                            let _ = OleSetClipboard(&obj);
+                        while let Ok(job) = todo.try_recv() {
+                            match job {
+                                Job::Offer(list, files) => {
+                                    let obj: IDataObject = Files { list, files, formats, events: events.clone() }.into();
+                                    let _ = OleSetClipboard(&obj);
+                                }
+                                Job::Look => {
+                                    // The desktop's own files (OLE's clipboard window is in this process).
+                                    let mut owner = 0;
+                                    GetWindowThreadProcessId(GetClipboardOwner().unwrap_or_default(), Some(&mut owner));
+                                    let own = owner == std::process::id();
+                                    let found = if own { None } else { OleGetClipboard().ok().and_then(|data| listed(&data, formats).map(|f| (data, f))) };
+                                    let _ = events.send(Event::Found(found.map(|(data, (files, at))| {
+                                        number += 1;
+                                        theirs.insert(0, Theirs { number, data, at, open: None });
+                                        theirs.truncate(KEPT);
+                                        (number, files)
+                                    })));
+                                }
+                                Job::Part(number, r) => {
+                                    let part = theirs.iter_mut().find(|t| t.number == number).and_then(|t| t.part(&r, formats));
+                                    let _ = events.send(Event::Part(part.unwrap_or_else(|| FileContentsResponse::new_error(r.stream_id))));
+                                }
+                            }
                         }
                         continue;
                     }
@@ -77,16 +118,174 @@ impl Ole {
                 }
             }
         });
-        Some(Self { thread: rx.recv().ok()?, next })
+        Some(Self { thread: rx.recv().ok()?, jobs })
     }
 
-    /// Puts the desktop's file list `list` on the clipboard here.
-    pub fn offer(&self, list: u32, files: Vec<RemoteFile>) {
-        *self.next.lock().unwrap() = Some((list, files));
+    fn ask(&self, job: Job) {
+        let _ = self.jobs.send(job);
         // SAFETY: posting to a thread that has a message queue (made before `start` returned).
         unsafe {
             let _ = PostThreadMessageW(self.thread, WM_APP, WPARAM(0), LPARAM(0));
         }
+    }
+
+    /// Puts the desktop's file list `list` on the clipboard here.
+    pub fn offer(&self, list: u32, files: Vec<RemoteFile>) {
+        self.ask(Job::Offer(list, files));
+    }
+
+    /// Looks for files another program has on the clipboard; `Event::Found` answers.
+    pub fn look(&self) {
+        self.ask(Job::Look);
+    }
+
+    /// Reads part of a file of the copy found under `number`; `Event::Part` answers.
+    pub fn part(&self, number: u32, r: FileContentsRequest) {
+        self.ask(Job::Part(number, r));
+    }
+}
+
+/// Files another program has on the clipboard.
+struct Theirs {
+    number: u32,
+    data: IDataObject,
+    /// Each file's place in the program's own list, by its index in the one the desktop got.
+    at: Vec<i32>,
+    /// The file read last, kept open: a desktop reads one from start to end.
+    open: Option<(i32, Content)>,
+}
+
+/// One such file's bytes, as the program gives them.
+enum Content {
+    Stream(IStream),
+    Bytes(Vec<u8>),
+}
+
+impl Theirs {
+    fn part(&mut self, r: &FileContentsRequest, formats: Formats) -> Option<FileContentsResponse<'static>> {
+        let at = *self.at.get(usize::try_from(r.index).ok()?)?;
+        if self.open.as_ref().is_none_or(|(i, _)| *i != at) {
+            self.open = Some((at, content(&self.data, formats, at)?));
+        }
+        let (_, content) = self.open.as_ref()?;
+        // SAFETY: plain calls on a stream this thread holds; reads go to a buffer of the size given.
+        unsafe {
+            let size = match content {
+                Content::Stream(s) => {
+                    let mut end = 0;
+                    s.Seek(0, STREAM_SEEK_END, Some(&mut end)).ok()?;
+                    end
+                }
+                Content::Bytes(b) => b.len() as u64,
+            };
+            if r.flags.contains(FileContentsFlags::SIZE) {
+                return Some(FileContentsResponse::new_size_response(r.stream_id, size));
+            }
+            // Never more than there is: the desktop names the size.
+            let n = u64::from(r.requested_size).min(size.saturating_sub(r.position)) as usize;
+            let out = match content {
+                Content::Bytes(b) => b.get(r.position as usize..)?[..n].to_vec(),
+                Content::Stream(s) => {
+                    s.Seek(r.position as i64, STREAM_SEEK_SET, None).ok()?;
+                    let mut out = vec![0u8; n];
+                    let mut got = 0;
+                    while got < n {
+                        let mut k = 0u32;
+                        s.Read(out[got..].as_mut_ptr().cast(), (n - got) as u32, Some(&mut k)).ok().ok()?;
+                        if k == 0 {
+                            break;
+                        }
+                        got += k as usize;
+                    }
+                    out.truncate(got);
+                    out
+                }
+            };
+            Some(FileContentsResponse::new_data_response(r.stream_id, out))
+        }
+    }
+}
+
+/// The files `data` holds, as the desktop gets them, with each one's place in `data`'s own list.
+fn listed(data: &IDataObject, formats: Formats) -> Option<(Vec<FileDescriptor>, Vec<i32>)> {
+    let bytes = medium(data, &Formats::etc(formats.descriptor, TYMED_HGLOBAL, -1), global)?;
+    let found = described(&bytes);
+    (!found.0.is_empty()).then_some(found)
+}
+
+/// The files of a FILEGROUPDESCRIPTORW's bytes. The channel skips a name it won't send, which would
+/// shift the files after it: such a one is left out here, and each kept one's place is noted.
+fn described(bytes: &[u8]) -> (Vec<FileDescriptor>, Vec<i32>) {
+    let each = bytes.get(4..).unwrap_or_default().as_chunks::<{ std::mem::size_of::<FILEDESCRIPTORW>() }>().0;
+    let count = bytes.get(..4).map_or(0, |n| u32::from_le_bytes(n.try_into().expect("4 bytes")) as usize);
+    let mut out = (vec![], vec![]);
+    for (i, d) in each.iter().take(count).enumerate() {
+        // SAFETY: the chunk is as long as this plain C struct, which any bytes make.
+        let d = unsafe { d.as_ptr().cast::<FILEDESCRIPTORW>().read_unaligned() };
+        let (flags, name) = (d.dwFlags, d.cFileName);
+        let name = String::from_utf16_lossy(&name[..name.iter().position(|&c| c == 0).unwrap_or(name.len())]).replace('/', "\\");
+        let (folder, file) = name.rsplit_once('\\').map_or((None, name.as_str()), |(f, n)| (Some(f), n));
+        if file.is_empty() || name.starts_with('\\') || name.as_bytes().get(1) == Some(&b':') {
+            continue;
+        }
+        let has = |f: windows::Win32::UI::Shell::FD_FLAGS| flags & f.0 as u32 != 0;
+        let dir = has(FD_ATTRIBUTES) && d.dwFileAttributes & DIRECTORY != 0;
+        let mut f = FileDescriptor::new(file).with_attributes(if dir { ClipboardFileAttributes::DIRECTORY } else { ClipboardFileAttributes::NORMAL });
+        if has(FD_FILESIZE) && !dir {
+            f = f.with_file_size(u64::from(d.nFileSizeHigh) << 32 | u64::from(d.nFileSizeLow));
+        }
+        if has(FD_WRITESTIME) {
+            let t = d.ftLastWriteTime;
+            f = f.with_last_write_time(u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime));
+        }
+        if let Some(folder) = folder {
+            f = f.with_relative_path(folder);
+        }
+        out.0.push(f);
+        out.1.push(i as i32);
+    }
+    out
+}
+
+/// File `at` of `data`.
+fn content(data: &IDataObject, formats: Formats, at: i32) -> Option<Content> {
+    let either = TYMED(TYMED_ISTREAM.0 | TYMED_HGLOBAL.0);
+    medium(data, &Formats::etc(formats.contents, either, at), |m| {
+        if m.tymed == TYMED_ISTREAM.0 as u32 {
+            // SAFETY: the medium says it holds a stream.
+            unsafe { (*m.u.pstm).clone() }.map(Content::Stream)
+        } else {
+            global(m).map(Content::Bytes)
+        }
+    })
+}
+
+/// What `take` makes of `data`'s answer to `f`, which is let go of after.
+fn medium<T>(data: &IDataObject, f: &FORMATETC, take: impl FnOnce(&STGMEDIUM) -> Option<T>) -> Option<T> {
+    // SAFETY: a valid FORMATETC; the medium is ours to release once read.
+    unsafe {
+        let mut m = data.GetData(f).ok()?;
+        let out = take(&m);
+        ReleaseStgMedium(&mut m);
+        out
+    }
+}
+
+/// The bytes of an HGLOBAL medium.
+fn global(m: &STGMEDIUM) -> Option<Vec<u8>> {
+    if m.tymed != TYMED_HGLOBAL.0 as u32 {
+        return None;
+    }
+    // SAFETY: the medium says it holds a global block, read whole while it's locked.
+    unsafe {
+        let h = m.u.hGlobal;
+        let p = GlobalLock(h);
+        if p.is_null() {
+            return None;
+        }
+        let out = std::slice::from_raw_parts(p.cast::<u8>(), GlobalSize(h)).to_vec();
+        let _ = GlobalUnlock(h);
+        Some(out)
     }
 }
 
@@ -120,7 +319,7 @@ struct Files {
     list: u32,
     files: Vec<RemoteFile>,
     formats: Formats,
-    reads: UnboundedSender<Read>,
+    events: UnboundedSender<Event>,
 }
 
 impl Files_Impl {
@@ -197,7 +396,7 @@ impl IDataObject_Impl for Files_Impl {
             index: index as u32,
             size: AtomicU64::new(self.files[index].size.unwrap_or(UNKNOWN)),
             pos: AtomicU64::new(0),
-            reads: self.reads.clone(),
+            events: self.events.clone(),
         }
         .into();
         Ok(STGMEDIUM { tymed: TYMED_ISTREAM.0 as u32, u: STGMEDIUM_0 { pstm: ManuallyDrop::new(Some(stream)) }, pUnkForRelease: ManuallyDrop::new(None) })
@@ -258,14 +457,14 @@ struct Stream {
     index: u32,
     size: AtomicU64,
     pos: AtomicU64,
-    reads: UnboundedSender<Read>,
+    events: UnboundedSender<Event>,
 }
 
 impl Stream_Impl {
     /// Asks the session for a part of the file (`size` 0: its length); None if that failed.
     fn ask(&self, position: u64, size: u32) -> Option<Vec<u8>> {
         let (tx, rx) = mpsc::channel();
-        self.reads.send(Read { list: self.list, index: self.index, position, size, reply: tx }).ok()?;
+        self.events.send(Event::Read(Read { list: self.list, index: self.index, position, size, reply: tx })).ok()?;
         rx.recv_timeout(WAIT).ok().flatten()
     }
 
@@ -369,5 +568,24 @@ impl IStream_Impl for Stream_Impl {
 
     fn Clone(&self) -> Result<IStream> {
         Err(E_NOTIMPL.into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The list this side writes reads back the same, folders and sizes with it, and a name the
+    /// channel would skip doesn't shift the files after it.
+    #[test]
+    fn descriptors_read_back() {
+        let f = |path: &str, dir, size| RemoteFile { path: path.into(), dir, size, written: Some(5 << 32 | 7) };
+        let bytes = descriptors(&[f("top", true, None), f("C:\\x", false, Some(1)), f("top\\sub\\é.txt", false, Some(5_000_000_000)), f("b", false, None)]);
+        let (files, at) = described(&bytes);
+        let got: Vec<_> = files.iter().map(|f| (f.relative_path.as_deref(), f.name.as_str(), f.file_size, f.last_write_time)).collect();
+        let t = Some(5 << 32 | 7);
+        assert_eq!(got, [(None, "top", None, t), (Some("top\\sub"), "é.txt", Some(5_000_000_000), t), (None, "b", None, t)]);
+        assert_eq!(at, [0, 2, 3]);
+        assert!(described(&bytes[..3]).0.is_empty());
     }
 }
