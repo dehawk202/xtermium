@@ -1,7 +1,25 @@
+<script lang="ts" module>
+  /** What Cut or Copy took, for Paste in any file panel: the files stay where they are until then.
+   *  Not the system's clipboard, which holds files of this computer. */
+  let clip = $state.raw<{ tab: number; dir: string; names: string[]; cut: boolean } | null>(null);
+  /** Where what's being dragged would land: the panel's tab, the folder, and what the panel says. */
+  let over = $state.raw<{ tab: number; dir: string; text: string } | null>(null);
+
+  /** The folder at a point: the row's under the pointer, the parent folder's button, else the one
+   *  the panel there shows. Null outside the panels, and under a dialog. */
+  function folderAt(x: number, y: number) {
+    const el = document.elementFromPoint(x, y);
+    const panel = el?.closest<HTMLElement>("[data-panel]");
+    const dir = el?.closest<HTMLElement>("[data-dir]")?.dataset.dir ?? panel?.dataset.cwd;
+    return panel && dir ? { tab: Number(panel.dataset.panel), dir } : null;
+  }
+</script>
+
 <script lang="ts">
   // File panel for a tab on screen: SFTP for SSH tabs (and VNC tabs, over an SSH connection of
-  // their own to the desktop's host), the Windows host's shares (SMB) for RDP tabs. The backend publishes its whole state as `files` events; this sends commands. Files
-  // dropped on the window upload to the current folder. An RDP tab's panel connects as the
+  // their own to the desktop's host), the Windows host's shares (SMB) for RDP tabs. The backend publishes its whole state as `files` events; this sends commands. Rows are
+  // picked as in a file manager and dragged onto folders, here or in another panel; files and
+  // folders dropped from the system upload. An RDP tab's panel connects as the
   // desktop's login once that's in (Settings > Defaults, or the session's own choice), else
   // after the user picks the account: the RDP login or another one.
   import { _ } from "./i18n.svelte";
@@ -9,22 +27,34 @@
   import { invoke } from "@tauri-apps/api/core";
   import { listen } from "@tauri-apps/api/event";
   import { getCurrentWebview } from "@tauri-apps/api/webview";
+  import { OS, shown } from "./actions";
   import { host, human, type Session } from "./api";
+  import { dragged, follow as drag } from "./drag";
   import Icon from "./Icon.svelte";
   import SessionIcon from "./SessionIcon.svelte";
-  import { app, lookOf } from "./state.svelte";
+  import { app, lookOf, toast } from "./state.svelte";
   import Modal from "./Modal.svelte";
   import { menu as menuAt } from "./menu";
+  import { keep, NONE, pick, step, type Picked } from "./pick";
 
-  type Entry = { name: string; dir: boolean; size: number; date: string };
-  type Transfer = { upload: boolean; label: string; done: number; total: number; ok: boolean | null; message: string };
+  type Entry = { name: string; dir: boolean; link: boolean; size: number; date: string };
+  /** `done` and `total` are bytes, or for a delete files and folders. Jobs run one at a time, in
+   *  turn: one not `started` waits for the ones before. */
+  type Transfer = {
+    what: "download" | "upload" | "copy" | "move" | "delete";
+    label: string;
+    started: boolean;
+    done: number;
+    total: number;
+    ok: boolean | null;
+    message: string;
+  };
   /** `listing`: a listing is on its way (a slow host's can take seconds). */
   type Snapshot = { tab: number; connected: boolean; cwd: string; entries: Entry[]; error: string; transfers: Transfer[]; listing: boolean };
 
   /** `rdp.connected`: the desktop is up, so its login is known. `cwd`: the shell's folder as the
    *  terminal reports it (OSC 7; "" when it doesn't), followed as it changes. */
   let { tab, session, rdp, cwd = "" }: { tab: number; session: Session; rdp: { host: string; user: string; connected: boolean } | null; cwd?: string } = $props();
-  let panel: HTMLElement;
 
   /** Raw: each event replaces it whole (ten a second during a transfer), nothing edits it. */
   let snap = $state.raw<Snapshot | null>(null);
@@ -33,12 +63,21 @@
   let login = $state({ who: "rdp", user: "", password: "", error: "" });
   let path = $state("");
   let editingPath = false;
-  let dropping = $state(false);
-  let menu = $state<{ x: number; y: number; e: Entry } | null>(null);
-  let rename = $state<{ from: string; to: string } | null>(null);
+  /** A menu at a point: for the picked rows (`names`), or the empty space (none). */
+  let menu = $state<{ x: number; y: number; names: string[] } | null>(null);
+  let rename = $state<{ dir: string; from: string; to: string } | null>(null);
   let mkdir = $state<string | null>(null);
+  /** Asking before a delete: full paths, so leaving the folder meanwhile changes nothing. */
+  let deleting = $state.raw<{ dir: string; names: string[] } | null>(null);
+  /** "Move to…" and "Copy to…": where to. */
+  let sending = $state<{ dir: string; names: string[]; cut: boolean; to: string } | null>(null);
+  /** Something arriving in a folder; `clash` are the names taken there, to ask about. */
+  type Arrival = { tab: number; to: string; cut: boolean; clash: string[] } & ({ op: "upload"; paths: string[] } | { op: "paste"; from: number; paths: string[] });
+  let asking = $state.raw<Arrival | null>(null);
 
-  const cmd = (c: object) => invoke("files", { id: tab, cmd: c });
+  const cmd = (c: object, id = tab) => invoke("files", { id, cmd: c }).catch(problem);
+  /** Said on the panel, as the server's own errors are. */
+  const problem = (e: unknown) => void (snap = snap && { ...snap, error: String(e) });
   const failed = (e: unknown) => (snap = { tab, connected: false, cwd: "", entries: [], error: String(e), transfers: [], listing: false });
 
   $effect(() => {
@@ -98,12 +137,12 @@
     }),
     getCurrentWebview().onDragDropEvent((e) => {
       const p = e.payload;
-      // With several panels open, the drop goes to the one under the pointer.
-      const r = panel.getBoundingClientRect();
-      const [x, y] = "position" in p ? [p.position.x / devicePixelRatio, p.position.y / devicePixelRatio] : [-1, -1];
-      const over = x >= r.left && x < r.right && y >= r.top && y < r.bottom;
-      dropping = over && (p.type === "enter" || p.type === "over");
-      if (p.type === "drop" && over && snap?.connected) cmd({ op: "upload", paths: p.paths });
+      // Every panel hears it: the one under the pointer takes it.
+      const at = "position" in p ? folderAt(p.position.x / devicePixelRatio, p.position.y / devicePixelRatio) : null;
+      if (p.type === "drop") {
+        over = null;
+        if (at?.tab === tab) arrive({ op: "upload", tab, to: at.dir, cut: false, paths: p.paths, clash: [] });
+      } else over = at && { ...at, text: _("Drop to upload to {path}", { path: at.dir }) };
     }),
   ];
   onDestroy(() => unlisten.forEach((u) => u.then((f) => f())));
@@ -118,22 +157,176 @@
   let scrolled = $state(0);
   let viewHeight = $state(0);
   const rows = $derived.by(() => {
-    const all = snap?.entries ?? [];
+    const all = entries;
     // Even, so the stripes don't swap as it scrolls; within the list when a shorter one came.
     const first = Math.max(0, Math.min(Math.floor(scrolled / ROW) - 20, all.length - 1)) & ~1;
     const shown = all.slice(first, first + Math.ceil(viewHeight / ROW) + 40);
-    return { shown, above: first * ROW, below: (all.length - first - shown.length) * ROW };
+    return { shown, first, above: first * ROW, below: (all.length - first - shown.length) * ROW };
   });
 
-  function open(e: Entry) {
-    if (e.dir) cmd({ op: "cd", path: join(snap!.cwd, e.name) });
-    else cmd({ op: "download", name: e.name, size: e.size });
+  const entries = $derived(snap?.entries ?? []);
+  const names = $derived(entries.map((e) => e.name));
+  const here = $derived(snap?.cwd ?? "");
+  /** The list of a Windows host's shares: nothing in it can be renamed, moved or deleted. */
+  const shares = $derived(!!rdp && here === "/");
+
+  // ---- picking rows: by name, until the folder on screen is another ----
+  let picked = $state.raw<Picked>(NONE);
+  let list = $state<HTMLElement>();
+  /** The folder `picked` is in. */
+  let pickedIn = "";
+  $effect(() => {
+    const all = names;
+    if (here !== pickedIn) {
+      pickedIn = here;
+      picked = NONE;
+      list?.scrollTo(0, 0);
+    } else untrack(() => (picked = keep(all, picked)));
+  });
+  /** The picked names in the list's order. */
+  const chosen = () => names.filter((n) => picked.chosen.has(n));
+  const paths = (dir: string, of: string[]) => of.map((n) => join(dir, n));
+  const entry = (name: string | null) => entries.find((e) => e.name === name);
+  const CTRL = OS === "macos" ? "Meta" : "Ctrl";
+  const ctrl = (e: MouseEvent | KeyboardEvent) => (OS === "macos" ? e.metaKey : e.ctrlKey);
+
+  /** Puts the keyboard's row on screen: rows out of view aren't in the page to scroll to. */
+  function reveal(name: string) {
+    const top = names.indexOf(name) * ROW;
+    if (!list || top < 0) return;
+    if (top < list.scrollTop) list.scrollTop = top;
+    else if (top + ROW > list.scrollTop + list.clientHeight) list.scrollTop = top + ROW - list.clientHeight;
   }
+
+  function open(e: Entry) {
+    const path = join(here, e.name);
+    if (e.dir) cmd({ op: "cd", path });
+    else if (e.link) cmd({ op: "open", path });
+    else cmd({ op: "download", paths: [path] });
+  }
+
+  function keydown(e: KeyboardEvent) {
+    const to = step(names, picked.cursor, e.key, Math.max(1, Math.floor(viewHeight / ROW) - 1));
+    if (to !== null && !e.altKey) {
+      // Ctrl walks without picking, for Space to pick one by one.
+      picked = ctrl(e) && !e.shiftKey ? { ...picked, cursor: to } : pick(names, picked, to, { range: e.shiftKey });
+      reveal(to);
+    } else if (e.key === "Enter") {
+      const at = entry(picked.cursor);
+      if (at) open(at);
+    } else if (e.key === " " && picked.cursor !== null) picked = pick(names, picked, picked.cursor, { add: true });
+    else if (e.key === "Escape" && (picked.chosen.size || clip?.cut)) {
+      picked = { ...NONE, cursor: picked.cursor };
+      if (clip?.cut) clip = null;
+    } else if (e.key === "F2") askRename(chosen());
+    else if (e.key === "Delete" || (OS === "macos" && e.metaKey && e.key === "Backspace")) askDelete(chosen());
+    else if (ctrl(e) && !e.altKey && !e.shiftKey && e.code === "KeyA") picked = { ...picked, chosen: new Set(names) };
+    else if (ctrl(e) && !e.altKey && !e.shiftKey && e.code === "KeyC") take(chosen(), false);
+    else if (ctrl(e) && !e.altKey && !e.shiftKey && e.code === "KeyX") take(chosen(), true);
+    else if (ctrl(e) && !e.altKey && !e.shiftKey && e.code === "KeyV") paste(here);
+    else return;
+    e.preventDefault();
+    e.stopPropagation();
+  }
+
+  /** The menu for the row under the pointer, picked first unless it is already; for the empty
+   *  space; or, from the keyboard (the menu key), for the row it's on. */
+  function contextMenu(e: MouseEvent, name?: string) {
+    e.preventDefault();
+    e.stopPropagation();
+    let [x, y] = [e.clientX, e.clientY];
+    if (name === undefined && e.button === 0 && picked.cursor !== null) {
+      name = picked.cursor;
+      const r = list!.getBoundingClientRect();
+      [x, y] = [r.left + 21, r.top + names.indexOf(name) * ROW - list!.scrollTop + ROW];
+    }
+    if (name !== undefined && !picked.chosen.has(name)) picked = pick(names, picked, name);
+    if (name === undefined) picked = NONE;
+    menu = { x, y, names: name === undefined ? [] : chosen() };
+  }
+
+  // ---- what's done with the picked ----
+  const askRename = (of: string[]) => void (of.length === 1 && !shares && (rename = { dir: here, from: of[0], to: of[0] }));
+  const askDelete = (of: string[]) => void (of.length && !shares && (deleting = { dir: here, names: of }));
+  function take(of: string[], cut: boolean) {
+    if (of.length && !shares) clip = { tab, dir: here, names: of, cut };
+  }
+  function paste(to: string) {
+    if (!clip) return;
+    const c = clip;
+    if (c.cut) clip = null;
+    arrive({ op: "paste", tab, from: c.tab, to, cut: c.cut, paths: paths(c.dir, c.names), clash: [] });
+    if (c.cut && c.tab !== tab) toast(_("Copied, not moved: between two hosts the originals stay."));
+  }
+  function doRename() {
+    const r = rename!;
+    if (!r.to || r.to.includes("/")) return;
+    if (r.to !== r.from) cmd({ op: "rename", from: join(r.dir, r.from), to: join(r.dir, r.to) });
+    rename = null;
+  }
+  function doSend() {
+    const s = sending!;
+    if (!s.to.trim()) return;
+    sending = null;
+    arrive({ op: "paste", tab, from: tab, to: s.to.startsWith("/") ? s.to : join(s.dir, s.to), cut: s.cut, paths: paths(s.dir, s.names), clash: [] });
+  }
+
+  /** Starts an upload, a copy or a move, once a question about names taken there is answered. */
+  async function arrive(a: Arrival) {
+    const back = a.op === "paste" && a.from === a.tab && a.paths.every((p) => parent(p) === a.to);
+    if (back && a.cut) return;
+    try {
+      // A copy where the original is gets a name of its own without asking.
+      const clash = back ? [] : await invoke<string[]>("files_clash", { id: a.tab, to: a.to, paths: a.paths, local: a.op === "upload" });
+      if (clash.length) asking = { ...a, clash };
+      else settle(a, "keep");
+    } catch (e) {
+      problem(e);
+    }
+  }
+  function settle({ tab: id, clash: _names, ...a }: Arrival, clash: "keep" | "replace") {
+    asking = null;
+    cmd({ ...a, clash }, id);
+  }
+
+  /** "name", or "3 items". */
+  const said = (of: string[]) => (of.length === 1 ? of[0] : _("{n} items", { n: of.length }));
+
+  // ---- dragging the picked rows onto a folder, here or in another panel ----
+  const grab = (e: PointerEvent, name: string) =>
+    drag(
+      e,
+      (m) => {
+        if (!picked.chosen.has(name)) picked = pick(names, picked, name);
+        const at = folderAt(m.clientX, m.clientY);
+        const own = at?.tab === tab;
+        // Not where they are, nor into one of themselves.
+        if (!at || shares || (own && (at.dir === here || chosen().some((n) => join(here, n) === at.dir)))) return void (over = null);
+        // Ctrl (Option on a Mac) copies; to another host it always does.
+        copying = !own || m.ctrlKey || m.altKey;
+        const what = { what: said(chosen()), path: at.dir };
+        over = { ...at, text: copying ? _("Copy {what} to {path}", what) : _("Move {what} to {path}", what) };
+      },
+      (dropped) => {
+        const at = over;
+        over = null;
+        if (dropped && at) arrive({ op: "paste", tab: at.tab, from: tab, to: at.dir, cut: !copying, paths: paths(here, chosen()), clash: [] });
+      },
+    );
+  let copying = false;
+
+  // The jobs as the panel lists them: what runs, how many wait, then what's done, the last first.
+  const running = $derived(snap?.transfers.filter((t) => t.ok === null && t.started) ?? []);
+  const waiting = $derived(snap?.transfers.filter((t) => !t.started).length ?? 0);
+  const finished = $derived(snap?.transfers.filter((t) => t.ok !== null).reverse() ?? []);
+  const ICONS = { download: "download", upload: "upload", copy: "copy", move: "transfer-alt", delete: "trash" };
 </script>
 
 <svelte:window onclick={() => (menu = null)} />
 
-<section class:dropping bind:this={panel}>
+{#snippet keys(k: string)}<span class="keys"><kbd>{shown(k)}</kbd></span>{/snippet}
+
+<section class:dropping={over?.tab === tab && over.dir === here} data-panel={tab} data-cwd={snap?.connected ? here : undefined}>
   <div class="row"><Icon name="folder-open" /><h3>{rdp ? _("Files on {host}", { host: rdp.host }) : session.kind.type === "vnc" ? _("SFTP on {host}", { host: session.kind.host }) : "SFTP"}</h3></div>
   {#if rdp && off}
     <p class="weak">{_("Shared folders are off for this session: its settings › Advanced turns them back on.")}</p>
@@ -158,7 +351,7 @@
     {/if}
   {:else}
     <div class="row">
-      <button class="icon-only" title={_("Parent folder")} onclick={() => cmd({ op: "cd", path: parent(snap!.cwd) })}><Icon name="up-arrow-alt" /></button>
+      <button class="icon-only" class:into={over?.tab === tab && over.dir === parent(here) && here !== "/"} data-dir={parent(here)} title={_("Parent folder")} onclick={() => cmd({ op: "cd", path: parent(snap!.cwd) })}><Icon name="up-arrow-alt" /></button>
       <button class="icon-only" title={_("Refresh")} onclick={() => cmd({ op: "cd", path: snap!.cwd })}><Icon name={snap.listing ? "loader-alt" : "refresh"} spin={snap.listing} /></button>
       <button class="icon-only" title={_("New folder")} onclick={() => (mkdir = "")}><Icon name="folder-plus" /></button>
     </div>
@@ -174,47 +367,81 @@
         <button class="flat icon-only" title={_("Dismiss")} onclick={() => cmd({ op: "dismiss" })}><Icon name="x" /></button>
       </div>
     {/if}
-    {#if dropping}
-      <div class="row drop"><Icon name="upload" /> {_("Drop to upload to {path}", { path: snap.cwd })}</div>
-    {/if}
-    <div class="list" bind:clientHeight={viewHeight} onscroll={(e) => (scrolled = e.currentTarget.scrollTop)}>
-      <div class="gap" style:height="{rows.above}px"></div>
-      {#each rows.shown as e (e.name)}
-        <button
-          class="flat entry"
-          ondblclick={() => open(e)}
-          oncontextmenu={(ev) => {
-            ev.preventDefault();
-            ev.stopPropagation();
-            menu = { x: ev.clientX, y: ev.clientY, e };
-          }}
+    <!-- The keyboard stays on the list, which names the row it's on: a row scrolled out of view
+         leaves the page, and would take the keyboard with it. -->
+    <div
+      class="list"
+      role="listbox"
+      tabindex="0"
+      aria-label={_("Files")}
+      aria-multiselectable="true"
+      aria-activedescendant={picked.cursor !== null ? `file-${tab}-${names.indexOf(picked.cursor)}` : undefined}
+      bind:this={list}
+      bind:clientHeight={viewHeight}
+      onscroll={(e) => (scrolled = e.currentTarget.scrollTop)}
+      onfocus={() => picked.cursor === null && names.length && (picked = { ...picked, cursor: names[0] })}
+      onkeydown={keydown}
+      onclick={(e) => !(e.target as HTMLElement).closest("[role=option]") && (picked = NONE)}
+      oncontextmenu={(e) => contextMenu(e)}
+    >
+      <div class="gap" role="presentation" style:height="{rows.above}px"></div>
+      {#each rows.shown as e, i (e.name)}
+        <!-- svelte-ignore a11y_click_events_have_key_events, a11y_interactive_supports_focus -->
+        <div
+          class="entry"
+          class:chosen={picked.chosen.has(e.name)}
+          class:cursor={picked.cursor === e.name}
+          class:cut={clip?.cut && clip.tab === tab && clip.dir === here && clip.names.includes(e.name)}
+          class:into={e.dir && over?.tab === tab && over.dir === join(here, e.name)}
+          id="file-{tab}-{rows.first + i}"
+          role="option"
+          aria-selected={picked.chosen.has(e.name)}
+          aria-setsize={entries.length}
+          aria-posinset={rows.first + i + 1}
+          data-dir={e.dir ? join(here, e.name) : undefined}
+          onpointerdown={(ev) => grab(ev, e.name)}
+          onclick={(ev) => !dragged() && (picked = pick(names, picked, e.name, { add: ctrl(ev), range: ev.shiftKey }))}
+          ondblclick={(ev) => !ctrl(ev) && !ev.shiftKey && open(e)}
+          oncontextmenu={(ev) => contextMenu(ev, e.name)}
         >
           <Icon name={e.dir ? "folder" : "file"} />
-          <span class="name">{e.name}</span>
-          <span class="weak">{e.dir ? "" : human(e.size)}</span>
+          <span class="name" title={e.name}>{e.name}</span>
+          <span class="weak">{e.dir ? "" : e.link ? _("link") : human(e.size)}</span>
           <span class="weak date">{e.date}</span>
-        </button>
-      {/each}
-      <div class="gap" style:height="{rows.below}px"></div>
-    </div>
-    {#if snap.transfers.length}
-      <div class="row"><strong class="grow">{_("Transfers")}</strong><button onclick={() => cmd({ op: "clear" })}>{_("Clear finished")}</button></div>
-      {#each snap.transfers as t, i (i)}
-        <div class="row transfer">
-          {#if t.ok === null}
-            <Icon name="loader-alt" spin />
-            <Icon name={t.upload ? "upload" : "download"} />
-            <div class="grow">
-              <div>{t.label}: {_("{done} of {total}", { done: human(t.done), total: human(t.total) })}</div>
-              <progress max={t.total || 1} value={t.done}></progress>
-            </div>
-          {:else if t.ok}
-            <Icon name="check-circle" color="var(--ok)" /><span class="grow">{t.label} {t.message}</span>
-          {:else}
-            <Icon name="x-circle" color="var(--error)" /><span class="grow error">{t.label}: {t.message}</span>
-          {/if}
         </div>
       {/each}
+      <div class="gap" role="presentation" style:height="{rows.below}px"></div>
+    </div>
+    <!-- over the list's end, so the rows don't move from under the pointer -->
+    {#if over?.tab === tab}<div class="hint" role="status">{over.text}</div>{/if}
+    {#if snap.transfers.length}
+      <div class="row"><strong class="grow">{_("Transfers")}</strong><button onclick={() => cmd({ op: "clear" })}>{_("Clear finished")}</button></div>
+      <div class="transfers">
+        {#each running as t, i (i)}
+          <div class="row">
+            <Icon name="loader-alt" spin />
+            <Icon name={ICONS[t.what]} />
+            <div class="grow">
+              <div>
+                {t.label}: {t.what === "delete"
+                  ? _("{done} of {total}", { done: t.done, total: t.total })
+                  : _("{done} of {total}", { done: human(t.done), total: human(t.total) })}
+              </div>
+              <progress max={t.total || 1} value={t.done}></progress>
+            </div>
+          </div>
+        {/each}
+        {#if waiting}<div class="weak">{_("{n} more waiting", { n: waiting })}</div>{/if}
+        {#each finished as t, i (i)}
+          <div class="row">
+            {#if t.ok}
+              <Icon name="check-circle" color="var(--ok)" /><span class="grow">{t.label} {t.message}</span>
+            {:else}
+              <Icon name="x-circle" color="var(--error)" /><Icon name={ICONS[t.what]} /><span class="grow error">{t.label}: {t.message}</span>
+            {/if}
+          </div>
+        {/each}
+      </div>
     {/if}
   {/if}
   <footer class="who row" title={session.name}>
@@ -223,21 +450,81 @@
 </section>
 
 {#if menu}
-  {@const e = menu.e}
+  {@const of = menu.names}
+  {@const only = of.length === 1 ? entry(of[0]) : undefined}
   <div class="menu" {@attach menuAt(() => (menu = null), menu.x, menu.y)}>
-    {#if !e.dir}<button onclick={() => cmd({ op: "download", name: e.name, size: e.size })}><Icon name="download" />{_("Download")}</button>{/if}
-    <button onclick={() => (rename = { from: e.name, to: e.name })}><Icon name="edit" />{_("Rename")}</button>
-    <button class="danger" onclick={() => cmd({ op: "delete", name: e.name, dir: e.dir })}><Icon name="trash" />{_("Delete")}</button>
+    {#if of.length}
+      {#if only?.dir}<button onclick={() => open(only)}><Icon name="folder-open" />{_("Open")}{@render keys("Enter")}</button>{/if}
+      <button onclick={() => cmd({ op: "download", paths: paths(here, of) })}><Icon name="download" />{_("Download")}</button>
+      {#if !shares}
+        <button class="sep" onclick={() => take(of, true)}>{_("Cut")}{@render keys(`${CTRL}+X`)}</button>
+        <button onclick={() => take(of, false)}><Icon name="copy" />{_("Copy")}{@render keys(`${CTRL}+C`)}</button>
+        {#if clip && only?.dir}<button onclick={() => paste(join(here, only.name))}><Icon name="paste" />{_("Paste into this folder")}</button>{/if}
+        <button onclick={() => (sending = { dir: here, names: of, cut: true, to: here })}><Icon name="transfer-alt" />{_("Move to…")}</button>
+        <button onclick={() => (sending = { dir: here, names: of, cut: false, to: here })}>{_("Copy to…")}</button>
+        {#if only}<button class="sep" onclick={() => askRename(of)}><Icon name="edit" />{_("Rename")}{@render keys("F2")}</button>{/if}
+        <button class="danger" onclick={() => askDelete(of)}><Icon name="trash" />{_("Delete…")}{@render keys(OS === "macos" ? "Meta+Backspace" : "Delete")}</button>
+      {/if}
+    {:else}
+      <button disabled={!clip || shares} onclick={() => paste(here)}><Icon name="paste" />{_("Paste")}{@render keys(`${CTRL}+V`)}</button>
+      <button disabled={shares} onclick={() => (mkdir = "")}><Icon name="folder-plus" />{_("New folder")}</button>
+    {/if}
   </div>
 {/if}
 
 {#if rename}
   {@const r = rename}
   <Modal title={_("Rename")} onclose={() => (rename = null)}>
-    <input bind:value={r.to} {@attach (el) => el.focus()} onkeydown={(e) => e.key === "Enter" && (cmd({ op: "rename", from: r.from, to: r.to }), (rename = null))} />
+    <input bind:value={r.to} {@attach (el) => el.focus()} onkeydown={(e) => e.key === "Enter" && doRename()} />
     <div class="row">
-      <button class="primary" onclick={() => (cmd({ op: "rename", from: r.from, to: r.to }), (rename = null))}>{_("Rename")}</button>
+      <button class="primary" disabled={!r.to || r.to.includes("/")} onclick={doRename}>{_("Rename")}</button>
       <button onclick={() => (rename = null)}>{_("Cancel")}</button>
+    </div>
+  </Modal>
+{/if}
+
+{#if sending}
+  {@const s = sending}
+  <Modal title={s.cut ? _("Move {what}", { what: said(s.names) }) : _("Copy {what}", { what: said(s.names) })} onclose={() => (sending = null)}>
+    <label class="col">{_("To the folder")}<input bind:value={s.to} {@attach (el) => el.focus()} onkeydown={(e) => e.key === "Enter" && doSend()} /></label>
+    <div class="row">
+      <button class="primary" disabled={!s.to.trim()} onclick={doSend}>{s.cut ? _("Move") : _("Copy")}</button>
+      <button onclick={() => (sending = null)}>{_("Cancel")}</button>
+    </div>
+  </Modal>
+{/if}
+
+{#snippet some(of: string[])}
+  <ul>
+    {#each of.slice(0, 8) as n (n)}<li>{n}</li>{/each}
+    {#if of.length > 8}<li class="weak">{_("and {n} more", { n: of.length - 8 })}</li>{/if}
+  </ul>
+{/snippet}
+
+{#if deleting}
+  {@const d = deleting}
+  {@const folders = d.names.some((n) => entry(n)?.dir)}
+  <Modal title={d.names.length === 1 ? _("Delete {name}?", { name: d.names[0] }) : _("Delete {n} items?", { n: d.names.length })} onclose={() => (deleting = null)}>
+    {#if d.names.length > 1}{@render some(d.names)}{/if}
+    <p>{folders ? _("Folders go with everything in them. This can't be undone.") : _("This can't be undone.")}</p>
+    <div class="row">
+      <button class="primary danger" onclick={() => (cmd({ op: "delete", paths: paths(d.dir, d.names) }), (deleting = null))}>{_("Delete")}</button>
+      <!-- it can't be undone: Enter cancels -->
+      <button {@attach (el) => el.focus()} onclick={() => (deleting = null)}>{_("Cancel")}</button>
+    </div>
+  </Modal>
+{/if}
+
+{#if asking}
+  {@const a = asking}
+  <Modal title={a.clash.length === 1 ? _("{name} is there already", { name: a.clash[0] }) : _("{n} names are taken there", { n: a.clash.length })} onclose={() => (asking = null)}>
+    {#if a.clash.length > 1}{@render some(a.clash)}{/if}
+    <p>{_("In {path}. Replace overwrites files for good, and puts folders together. Keep both gives what arrives a new name.", { path: a.to })}</p>
+    <div class="row">
+      <!-- Enter keeps both, which loses nothing -->
+      <button class="primary" {@attach (el) => el.focus()} onclick={() => settle(a, "keep")}>{_("Keep both")}</button>
+      <button onclick={() => settle(a, "replace")}>{_("Replace")}</button>
+      <button onclick={() => (asking = null)}>{_("Cancel")}</button>
     </div>
   </Modal>
 {/if}
@@ -254,6 +541,7 @@
 
 <style>
   section {
+    position: relative; /* for the hint over the list */
     flex: 1;
     display: flex;
     flex-direction: column;
@@ -281,8 +569,23 @@
     outline: 1px solid var(--gold);
     outline-offset: -2px;
   }
-  .drop {
-    font-weight: 600;
+  /* what letting go here does, on the panel's foot */
+  .hint {
+    position: absolute;
+    inset-inline: 8px;
+    bottom: calc(var(--row) + 8px);
+    padding: 3px 8px;
+    border: 1px solid var(--line);
+    border-radius: var(--r-control);
+    background: rgb(var(--panel-rgb));
+    box-shadow: var(--shadow-float);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    pointer-events: none;
+  }
+  .into {
+    background: color-mix(in srgb, var(--gold-fill) 18%, transparent);
   }
   .list {
     flex: 1;
@@ -294,6 +597,10 @@
   .entry {
     display: grid;
     grid-template-columns: 16px 1fr auto auto;
+    align-items: center;
+    cursor: default;
+    user-select: none;
+    white-space: nowrap;
     gap: 8px;
     text-align: start;
     flex: none;
@@ -308,6 +615,26 @@
   .entry:nth-child(even) {
     background: rgba(127, 127, 127, 0.06);
   }
+  .entry:hover {
+    background: var(--raised);
+  }
+  .entry.chosen {
+    background: var(--gold-soft);
+  }
+  .entry.into {
+    background: color-mix(in srgb, var(--gold-fill) 18%, transparent);
+  }
+  /* cut, and waiting for a paste */
+  .entry.cut {
+    opacity: 0.55;
+  }
+  .list:focus {
+    outline: none;
+  }
+  .list:focus-visible .entry.cursor {
+    outline: 1px solid var(--gold);
+    outline-offset: -1px;
+  }
   .name {
     overflow: hidden;
     text-overflow: ellipsis;
@@ -315,8 +642,22 @@
   .date {
     font-size: var(--t-s);
   }
-  .transfer progress {
+  .transfers {
+    flex: none;
+    max-height: calc(var(--row) * 8);
+    overflow: auto;
+    display: flex;
+    flex-direction: column;
+    gap: var(--gap);
+    overflow-wrap: anywhere;
+  }
+  .transfers progress {
     width: 100%;
+  }
+  ul {
+    margin: 0;
+    padding-inline-start: 21px;
+    overflow-wrap: anywhere;
   }
   .col {
     display: flex;

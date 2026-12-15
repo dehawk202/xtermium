@@ -1016,7 +1016,7 @@ async fn socks5_request<S: AsyncRead + AsyncWrite + Unpin>(s: &mut S) -> Result<
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[tokio::test]
@@ -1036,7 +1036,7 @@ mod tests {
 
     /// The trusted-keys store for SSH tests: one place and one key for all of them, as they run
     /// in parallel in one process.
-    fn test_home() -> std::path::PathBuf {
+    pub(crate) fn test_home() -> std::path::PathBuf {
         let home = std::env::temp_dir().join(format!("xtermium-test-{}", std::process::id()));
         // SAFETY: every test sets the same value.
         unsafe { std::env::set_var("XTERMIUM_HOME", &home) };
@@ -1615,11 +1615,47 @@ mod tests {
         }
     }
 
-    /// Flat in-memory filesystem: enough SFTP for list / upload / download / delete.
+    /// In-memory filesystem: enough SFTP for the file panel. `/mnt` counts as another file system:
+    /// nothing is renamed in or out of it.
     #[derive(Default)]
-    struct MemFs {
-        files: std::collections::BTreeMap<String, Vec<u8>>,
+    pub(crate) struct MemFs {
+        pub files: std::collections::BTreeMap<String, Vec<u8>>,
+        pub dirs: std::collections::BTreeSet<String>,
+        /// Symlinks, and the full path each leads to.
+        pub links: std::collections::BTreeMap<String, String>,
+        /// Names a hostile server adds to a folder's listing: the folder, the name.
+        pub lies: Vec<(String, String)>,
         listed: bool,
+    }
+
+    impl MemFs {
+        /// The path with the links on the way followed, and the one at its end if `last`.
+        fn real(&self, path: &str, last: bool) -> String {
+            let mut at = path.to_string();
+            for _ in 0..16 {
+                let under = |l: &String| at.strip_prefix(l.as_str()).is_some_and(|r| r.starts_with('/') || (last && r.is_empty()));
+                let Some((l, to)) = self.links.iter().find(|(l, _)| under(l)) else { break };
+                at = format!("{to}{}", &at[l.len()..]);
+            }
+            at
+        }
+
+        fn attrs(&self, path: &str) -> Result<russh_sftp::protocol::FileAttributes, russh_sftp::protocol::StatusCode> {
+            let (size, mode) = match self.files.get(path) {
+                Some(f) => (f.len(), 0o100644),
+                None if path == "/" || self.dirs.contains(path) => (0, 0o040755),
+                None if self.links.contains_key(path) => (0, 0o120777),
+                None => return Err(russh_sftp::protocol::StatusCode::NoSuchFile),
+            };
+            Ok(russh_sftp::protocol::FileAttributes { size: Some(size as u64), permissions: Some(mode), ..Default::default() })
+        }
+    }
+
+    /// An SFTP session on `fs`, without SSH under it.
+    pub(crate) async fn mem_sftp(fs: MemFs) -> russh_sftp::client::SftpSession {
+        let (client, server) = tokio::io::duplex(1 << 20);
+        tokio::spawn(async move { russh_sftp::server::run(server, fs).await });
+        russh_sftp::client::SftpSession::new(client).await.unwrap()
     }
 
     impl russh_sftp::server::Handler for MemFs {
@@ -1627,8 +1663,57 @@ mod tests {
         fn unimplemented(&self) -> Self::Error {
             russh_sftp::protocol::StatusCode::OpUnsupported
         }
-        async fn realpath(&mut self, id: u32, _: String) -> Result<russh_sftp::protocol::Name, Self::Error> {
-            Ok(russh_sftp::protocol::Name { id, files: vec![russh_sftp::protocol::File::dummy("/")] })
+        async fn realpath(&mut self, id: u32, path: String) -> Result<russh_sftp::protocol::Name, Self::Error> {
+            let path = if path == "." { "/".into() } else { self.real(&path, true) };
+            Ok(russh_sftp::protocol::Name { id, files: vec![russh_sftp::protocol::File::dummy(path)] })
+        }
+        async fn stat(&mut self, id: u32, path: String) -> Result<russh_sftp::protocol::Attrs, Self::Error> {
+            Ok(russh_sftp::protocol::Attrs { id, attrs: self.attrs(&self.real(&path, true))? })
+        }
+        async fn lstat(&mut self, id: u32, path: String) -> Result<russh_sftp::protocol::Attrs, Self::Error> {
+            Ok(russh_sftp::protocol::Attrs { id, attrs: self.attrs(&self.real(&path, false))? })
+        }
+        async fn setstat(
+            &mut self,
+            id: u32,
+            _: String,
+            _: russh_sftp::protocol::FileAttributes,
+        ) -> Result<russh_sftp::protocol::Status, Self::Error> {
+            Ok(ok(id))
+        }
+        async fn mkdir(
+            &mut self,
+            id: u32,
+            path: String,
+            _: russh_sftp::protocol::FileAttributes,
+        ) -> Result<russh_sftp::protocol::Status, Self::Error> {
+            let path = self.real(&path, false);
+            if self.attrs(&path).is_ok() {
+                return Err(russh_sftp::protocol::StatusCode::Failure);
+            }
+            self.dirs.insert(path);
+            Ok(ok(id))
+        }
+        async fn rmdir(&mut self, id: u32, path: String) -> Result<russh_sftp::protocol::Status, Self::Error> {
+            let path = self.real(&path, false);
+            let under = format!("{path}/");
+            let full = self.files.keys().chain(&self.dirs).chain(self.links.keys()).any(|p| p.starts_with(&under));
+            if full || !self.dirs.remove(&path) {
+                return Err(russh_sftp::protocol::StatusCode::Failure);
+            }
+            Ok(ok(id))
+        }
+        async fn rename(&mut self, id: u32, from: String, to: String) -> Result<russh_sftp::protocol::Status, Self::Error> {
+            let (from, to) = (self.real(&from, false), self.real(&to, false));
+            if self.attrs(&to).is_ok() || from.starts_with("/mnt") != to.starts_with("/mnt") {
+                return Err(russh_sftp::protocol::StatusCode::Failure);
+            }
+            self.attrs(&from)?;
+            let moved = |p: &String| p.strip_prefix(&from).filter(|r| r.is_empty() || r.starts_with('/')).map(|r| format!("{to}{r}"));
+            self.files = std::mem::take(&mut self.files).into_iter().map(|(p, f)| (moved(&p).unwrap_or(p), f)).collect();
+            self.links = std::mem::take(&mut self.links).into_iter().map(|(p, t)| (moved(&p).unwrap_or(p), t)).collect();
+            self.dirs = std::mem::take(&mut self.dirs).into_iter().map(|p| moved(&p).unwrap_or(p)).collect();
+            Ok(ok(id))
         }
         async fn open(
             &mut self,
@@ -1637,6 +1722,7 @@ mod tests {
             flags: russh_sftp::protocol::OpenFlags,
             _: russh_sftp::protocol::FileAttributes,
         ) -> Result<russh_sftp::protocol::Handle, Self::Error> {
+            let path = self.real(&path, true);
             if flags.contains(russh_sftp::protocol::OpenFlags::CREATE) {
                 self.files.insert(path.clone(), vec![]);
             } else if !self.files.contains_key(&path) {
@@ -1688,27 +1774,26 @@ mod tests {
             self.listed = false;
             Ok(russh_sftp::protocol::Handle { id, handle: path.into() })
         }
-        async fn readdir(&mut self, id: u32, _: russh_sftp::protocol::SftpHandle) -> Result<russh_sftp::protocol::Name, Self::Error> {
+        async fn readdir(&mut self, id: u32, h: russh_sftp::protocol::SftpHandle) -> Result<russh_sftp::protocol::Name, Self::Error> {
             if std::mem::replace(&mut self.listed, true) {
                 return Err(russh_sftp::protocol::StatusCode::Eof);
             }
-            let files = self
-                .files
-                .iter()
-                .map(|(name, data)| {
-                    let a = russh_sftp::protocol::FileAttributes {
-                        size: Some(data.len() as u64),
-                        permissions: Some(0o100644),
-                        ..Default::default()
-                    };
-                    russh_sftp::protocol::File::new(name.trim_start_matches('/'), a)
-                })
+            let dir = self.real(&name(&h), true);
+            let under = format!("{}/", dir.trim_end_matches('/'));
+            let all = self.files.keys().chain(&self.dirs).chain(self.links.keys());
+            let mut files: Vec<_> = all
+                .filter_map(|p| p.strip_prefix(&under).filter(|n| !n.contains('/')).map(|n| (n, self.attrs(p))))
+                .map(|(n, a)| russh_sftp::protocol::File::new(n, a.unwrap()))
                 .collect();
+            for (_, n) in self.lies.iter().filter(|(d, _)| *d == dir) {
+                files.push(russh_sftp::protocol::File::new(n.as_str(), self.attrs("/lie").unwrap()));
+            }
             Ok(russh_sftp::protocol::Name { id, files })
         }
         async fn remove(&mut self, id: u32, path: String) -> Result<russh_sftp::protocol::Status, Self::Error> {
-            self.files.remove(&path).ok_or(russh_sftp::protocol::StatusCode::NoSuchFile)?;
-            Ok(ok(id))
+            let path = self.real(&path, false);
+            let gone = self.links.remove(&path).is_some() || self.files.remove(&path).is_some();
+            if gone { Ok(ok(id)) } else { Err(russh_sftp::protocol::StatusCode::NoSuchFile) }
         }
     }
 

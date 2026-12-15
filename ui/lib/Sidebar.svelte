@@ -13,6 +13,7 @@
   import Appearance from "./Appearance.svelte";
   import Export from "./Export.svelte";
   import Icon from "./Icon.svelte";
+  import { dragged, follow } from "./drag";
   import { menu as menuAt } from "./menu";
   import Modal from "./Modal.svelte";
   import SessionIcon from "./SessionIcon.svelte";
@@ -420,35 +421,6 @@
   /** The tree isn't in the order things were dragged into (sorted, or a search's hits): a drag
    *  still moves into a folder, but puts nothing between two rows. */
   const placed = $derived(!!order || words.length > 0);
-  /** A drag just ended: the click that follows doesn't open the session or folder. */
-  let dragged = false;
-
-  /** Follows a drag that starts at `e` once it has moved a little: `over` on each move, then
-   *  `done(true)` on release, `done(false)` if cancelled. */
-  function follow(e: PointerEvent, over: (m: PointerEvent) => void, done: (dropped: boolean) => void) {
-    if (e.button !== 0) return;
-    const el = e.currentTarget as HTMLElement;
-    const [x0, y0] = [e.clientX, e.clientY];
-    let moving = false;
-    const move = (m: PointerEvent) => {
-      if (!moving) {
-        if (Math.hypot(m.clientX - x0, m.clientY - y0) < 6) return;
-        el.setPointerCapture(m.pointerId);
-        moving = dragged = true;
-      }
-      over(m);
-    };
-    const end = (u: PointerEvent) => {
-      removeEventListener("pointermove", move);
-      removeEventListener("pointerup", end);
-      removeEventListener("pointercancel", end);
-      if (moving) done(u.type === "pointerup");
-      setTimeout(() => (dragged = false));
-    };
-    addEventListener("pointermove", move);
-    addEventListener("pointerup", end);
-    addEventListener("pointercancel", end);
-  }
 
   const grab = (e: PointerEvent, i: number) =>
     follow(
@@ -631,7 +603,7 @@
     tabindex="-1"
     title={details(s, on)}
     onpointerdown={(e) => grab(e, i)}
-    onclick={(e) => !dragged && !choose(e, "s" + i) && one && onopen(s)}
+    onclick={(e) => !dragged() && !choose(e, "s" + i) && one && onopen(s)}
     ondblclick={(e) => !one && !(e.ctrlKey || e.metaKey || e.shiftKey) && onopen(s)}
     oncontextmenu={(e) => contextMenu(e, { i })}
   >
@@ -661,7 +633,7 @@
         : _("{folder}: {n} sessions", { folder: p.split("/").pop()!, n: child.count })}
       title={tags.length ? `Tags: ${tags.join(", ")}` : p}
       onpointerdown={(e) => grabFolder(e, p)}
-      onclick={(e) => !dragged && !choose(e, "f" + p) && (open[p] = !open[p])}
+      onclick={(e) => !dragged() && !choose(e, "f" + p) && (open[p] = !open[p])}
       oncontextmenu={(e) => contextMenu(e, { folder: p })}
     >
       <span class="caret" class:down={isOpen(p)}><Icon name="chevron-right" size={14} /></span><SessionIcon {icon} color={iconTint} still={folderOf(p)?.still} /><span class="name grow" class:tinted={!!tint} style:--tint={tint || null}>{name}</span>
