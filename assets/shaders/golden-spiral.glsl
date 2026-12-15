@@ -42,7 +42,8 @@ void mainImage(out vec4 color, in vec2 at) {
     // The smallest come up out of the dark.
     float near = smoothstep(0.002, 0.05, side);
     light = max(light, near * 0.26 * smoothstep(thin + px, thin, abs(edge)));
-    light = max(light, near * 0.58 * smoothstep(bold + px, bold, arc) * step(away, 0.0));
+    // The arc touches its square's sides, so half of its line lies outside them there.
+    light = max(light, near * 0.58 * smoothstep(bold + px, bold, arc) * step(away, bold + px));
   }
   color = vec4(vec3(mix(light, 1.0 - light * 0.92, LIGHT)), 1.0);
 }
