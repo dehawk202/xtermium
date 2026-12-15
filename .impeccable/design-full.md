@@ -791,8 +791,9 @@ Quiet and exact: small, flat faces that brighten a step under the pointer.
 
 ### Navigation
 - **Tab strip:** a 34px panel bar. Tabs are flat, split by hairlines, `weak` when idle. The
-  active tab is the one lit tile: a `raised` ground and a 2px amber line under it, the accent the
-  focused pane's ring wears, so one look finds where the keyboard is. A 2px
+  active tab is the one lit tile: a `raised` ground (on light, where `raised` is darker than the
+  strip, the white of `bg`) and a 2px amber line under it, the accent the focused pane's ring
+  wears, so one look finds where the keyboard is. A 2px
   connector sits on top of each tab, in its mark (the tab's own, else its session's or folder's)
   or else its kind hue: drawn dim (30%) on every tab, whether it is connected or idle, at 50% when
   the tab is visible in a split, and full on the active one. A tab whose connection is gone draws

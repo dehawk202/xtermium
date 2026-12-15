@@ -3246,6 +3246,11 @@
     color: var(--fg);
     box-shadow: inset 0 -2px var(--gold-fill);
   }
+  /* On light `raised` is a grey darker than the strip, which would put the lit tile out: it takes
+     the white of the work under it. (`:where` adds no weight, so a tab held over it still shows.) */
+  :global(:where(:root[data-theme="light"])) .tab.active {
+    background: rgb(var(--bg-rgb));
+  }
   .tab:not(.visible) .label :global(.icon) {
     opacity: var(--dim);
   }
