@@ -7,12 +7,14 @@
   import { _ } from "./i18n.svelte";
   import { invoke } from "@tauri-apps/api/core";
   import { FITS, type Background, type Settings } from "./api";
+  import { OS } from "./actions";
   import Icon from "./Icon.svelte";
   import { shadersIn, toggled } from "./backdrop";
   import { fault, show } from "./shader";
   import { NAMES, SHADERS } from "./shaders";
   import { app, toast } from "./state.svelte";
   import { filled } from "./slider";
+  import { EFFECTS, listenNow, setSound, soundOptions } from "./sound";
 
   /** Whose background the rows below set: every workspace's, or the one in use's own (it starts
    *  on the one this window shows). */
@@ -40,6 +42,19 @@
   let url = $state("");
   let busy = $state(false);
   let error = $state("");
+  /** The sound test's options (sound.ts). */
+  const heed = $state(soundOptions());
+  /** Why nothing is heard, asked when this opens too. */
+  let deaf = $state("");
+  const hearIt = async () => (deaf = heed.on ? await listenNow() : (await listenNow(), ""));
+  if (heed.on) void hearIt();
+  const full = $derived(_("Reset to {keys}", { keys: _("{n} %", { n: 100 }) }));
+  /** One effect's slider back to its default. The button hides, so the keyboard goes to the slider. */
+  function resetMuch(e: MouseEvent, id: keyof typeof heed.much) {
+    heed.much[id] = 1;
+    setSound({ much: $state.snapshot(heed.much) });
+    (e.currentTarget as HTMLElement).parentElement?.querySelector<HTMLInputElement>("input[type=range]")?.focus();
+  }
   /** The built-in shaders it is now. */
   const on = $derived(shadersIn(b, NAMES));
 
@@ -135,6 +150,28 @@
   <button class="flat icon-only back" class:same disabled={same || !b.kind} {title} aria-label={title} onclick={resetShow}><Icon name="refresh" /></button>
 </div>
 
+{#if b.kind === "shader"}
+  <span class="top">{_("Sound")}</span>
+  <div class="col">
+    <label class="check"><input type="checkbox" bind:checked={heed.on} onchange={() => (setSound({ on: heed.on }), hearIt())} />{_("Move with what this computer plays (test)")}</label>
+    {#if heed.on && OS === "macos"}<span class="weak">{_("Nothing moves? Allow xtermium in System Settings › Privacy & Security › Screen & System Audio Recording.")}</span>{/if}
+    {#if deaf}<pre class="error">{deaf}</pre>{/if}
+  </div>
+  {#if heed.on}
+    <span class="top">{_("Effects")}</span>
+    <div class="col">
+      {#each EFFECTS as [id, name] (id)}
+        {@const on = !heed.off.includes(id)}
+        <div class="row effect">
+          <label class="check"><input type="checkbox" checked={on} onchange={() => setSound({ off: (heed.off = on ? [...heed.off, id] : heed.off.filter((e) => e !== id)) })} />{_(name)}</label>
+          <input type="range" aria-label={_(name)} min="0.1" max="2" step="0.1" disabled={!on} bind:value={heed.much[id]} oninput={() => setSound({ much: $state.snapshot(heed.much) })} {@attach filled(heed.much[id])} />{_("{n} %", { n: Math.round(heed.much[id] * 100) })}
+          <button class="flat icon-only back" class:same={heed.much[id] === 1} disabled={!on} title={full} aria-label={full} onclick={(e) => resetMuch(e, id)}><Icon name="refresh" /></button>
+        </div>
+      {/each}
+    </div>
+  {/if}
+{/if}
+
 <style>
   .col {
     display: flex;
@@ -164,6 +201,9 @@
     width: 144px;
     height: 89px;
     border-radius: calc(var(--r-control) - var(--pad));
+  }
+  .effect label {
+    flex: 0 0 144px;
   }
   .name {
     min-width: 0;

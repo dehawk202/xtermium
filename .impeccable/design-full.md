@@ -1024,7 +1024,9 @@ whole, tile at its size, or sit centred at its size (`FITS`). A shader always fi
 brings its own (`ui/lib/shaders.ts`, files in `assets/shaders`): black and white, the negative on
 light (Liquid metal and Star nest keep their own colours in both), always moving, drawn at full resolution and 60 frames a second, and calm enough for text at
 25%. The picker shows each one running on a tile of 144 by 89px over its name, `picked` when in
-use. Each tile turns its own on and off, and of several the brightest shows at each pixel (the
+use. Shaders can move with what the computer plays (`sound.ts`, off by default): on the beat they run
+faster, come a little nearer and light up, each effect with its own checkbox, slider and reset button.
+Each tile turns its own on and off, and of several the brightest shows at each pixel (the
 darkest on light), so text reads as well over many as over one. The tiles keep still under reduced motion. The title
 bar's centre field is `rgba(var(--deep-rgb), var(--chrome-alpha))` in both themes, so it is
 see-through over a background like the panels.

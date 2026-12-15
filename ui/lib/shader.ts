@@ -7,6 +7,7 @@
 // light asks for every pixel and 60 frames with a line `#pragma xtermium(sharp)`, which other
 // GLSL compilers pass over.
 import { _ } from "./i18n.svelte";
+import { hear, push, sound } from "./sound";
 
 const SCALE = 0.5;
 const FPS = 30;
@@ -35,13 +36,14 @@ uniform vec3 iChannelResolution[4];
 #define XTERMIUM 1
 uniform float xtermiumLight;
 uniform float xtermiumPreview;
+uniform float xtermiumZoom, xtermiumGlow;
 out vec4 xtermiumColor;
 `;
-const MAIN = "\nvoid main() { mainImage(xtermiumColor, gl_FragCoord.xy); xtermiumColor.a = 1.0; }\n";
+const MAIN = "\nvoid main() {\n  mainImage(xtermiumColor, (gl_FragCoord.xy - 0.5 * iResolution.xy) / xtermiumZoom + 0.5 * iResolution.xy);\n  vec3 lit = mix(xtermiumColor.rgb, 1.0 - xtermiumColor.rgb, xtermiumLight);\n  lit = min(lit * xtermiumGlow, max(lit, vec3(0.95)));\n  xtermiumColor = vec4(mix(lit, 1.0 - lit, xtermiumLight), 1.0);\n}\n";
 const VERTEX_300 = "#version 300 es\nin vec2 p;\nvoid main() { gl_Position = vec4(p, 0.0, 1.0); }";
 const VERTEX_100 = "attribute vec2 p;\nvoid main() { gl_Position = vec4(p, 0.0, 1.0); }";
 /** Uniforms set when a shader has them: Shadertoy's, GLSL Sandbox's and The Book of Shaders'. */
-const UNIFORMS = ["iResolution", "iTime", "iTimeDelta", "iFrame", "iMouse", "iDate", "time", "resolution", "mouse", "u_time", "u_resolution", "u_mouse", "xtermiumLight", "xtermiumPreview"];
+const UNIFORMS = ["iResolution", "iTime", "iTimeDelta", "iFrame", "iMouse", "iDate", "time", "resolution", "mouse", "u_time", "u_resolution", "u_mouse", "xtermiumLight", "xtermiumPreview", "xtermiumZoom", "xtermiumGlow"];
 
 type Program = { prog: WebGLProgram; at: Record<string, WebGLUniformLocation | null> };
 
@@ -182,6 +184,7 @@ function tick(now: number) {
   if (now - last < 1000 / fps - 4) return;
   const dt = (now - last) / 1000;
   last = now;
+  hear(dt);
   // Half a second's worth of late frames, less the ones in time, and it's drawn coarser. It may have
   // been a busy terminal, so it gets sharper again later, after twice as long each time. A long gap
   // is the window having been hidden, or the page busy once.
@@ -213,12 +216,15 @@ function tick(now: number) {
   if (canvas.width !== cw || canvas.height !== ch) [canvas.width, canvas.height] = [cw, ch];
   for (const { list, k, w, h } of all) {
     // All of them are asked for at once, so they compile side by side; the ones done are drawn.
-    const layers = list[0].srcs.map(compiled).filter((p) => typeof p === "object");
+    const layers = list[0].srcs.flatMap((src) => {
+      const made = compiled(src);
+      return typeof made === "object" ? [{ ...made, ahead: list[0].preview ? 0 : sound.ahead * push(src) }] : [];
+    });
     if (!layers.length) continue;
-    const t = list[0].preview && lessMotion.matches ? 100 : ((now - start) / 1000) % AGE;
     g.viewport(0, 0, w, h);
     g.blendEquation(light ? g.MIN : g.MAX);
-    for (const [i, { prog, at: u }] of layers.entries()) {
+    for (const [i, { prog, at: u, ahead }] of layers.entries()) {
+      const t = list[0].preview && lessMotion.matches ? 100 : ((now - start) / 1000 + ahead) % AGE;
       if (i) g.enable(g.BLEND);
       else g.disable(g.BLEND);
       g.useProgram(prog);
@@ -227,6 +233,8 @@ function tick(now: number) {
       g.uniform1f(u.iTimeDelta, dt);
       g.uniform1f(u.xtermiumLight, light);
       g.uniform1f(u.xtermiumPreview, +list[0].preview);
+      g.uniform1f(u.xtermiumZoom, list[0].preview ? 1 : sound.zoom);
+      g.uniform1f(u.xtermiumGlow, list[0].preview ? 1 : sound.glow);
       g.uniform1i(u.iFrame, frames);
       g.uniform4f(u.iMouse, 0, 0, 0, 0);
       g.uniform4f(u.iDate, d.getFullYear(), d.getMonth(), d.getDate(), d.getHours() * 3600 + d.getMinutes() * 60 + d.getSeconds());
