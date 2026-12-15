@@ -1904,18 +1904,32 @@ fn smb_connect(app: State<App>, handle: AppHandle, id: u32, user: Option<String>
     Ok(())
 }
 
-#[tauri::command]
-fn files(app: State<App>, id: u32, cmd: files::Cmd) {
-    let tabs = app.tabs.lock().unwrap();
-    let b = match tabs.get(&id) {
-        Some(Tab::Term(t)) => t.files.as_ref(),
-        Some(Tab::Rdp(t)) => t.files.as_ref(),
-        Some(Tab::Vnc(t)) => t.files.as_ref(),
-        None => None,
-    };
-    if let Some(b) = b {
-        b.cmd(cmd);
+/// The file panel open on a tab.
+fn files_of(app: &App, id: u32) -> Option<files::Browser> {
+    match app.tabs.lock().unwrap().get(&id)? {
+        Tab::Term(t) => t.files.clone(),
+        Tab::Rdp(t) => t.files.clone(),
+        Tab::Vnc(t) => t.files.clone(),
     }
+}
+
+#[tauri::command]
+fn files(app: State<App>, id: u32, cmd: files::Cmd) -> Res<()> {
+    let from = match &cmd {
+        files::Cmd::Paste { from, .. } if *from != id => Some(files_of(&app, *from).ok_or("The tab these files are on is closed.")?),
+        _ => None,
+    };
+    if let Some(b) = files_of(&app, id) {
+        b.cmd(cmd, from);
+    }
+    Ok(())
+}
+
+/// The names among `paths` that are taken in a panel's folder `to` (`files::Browser::clashes`).
+#[tauri::command]
+async fn files_clash(app: State<'_, App>, id: u32, to: String, paths: Vec<String>, local: bool) -> Res<Vec<String>> {
+    let b = files_of(&app, id).ok_or("no such tab")?;
+    b.clashes(&to, &paths, local).await
 }
 
 #[tauri::command]
@@ -2236,6 +2250,7 @@ fn main() {
             files_open,
             smb_connect,
             files,
+            files_clash,
             tunnel_start,
             tunnel_stop,
             tunnel_stats,

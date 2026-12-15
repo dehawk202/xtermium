@@ -34,6 +34,7 @@ Four commands cover the app: `npm run check` (types), `npm test` (UI and script 
 | `ui/lib/schemes.test.ts` | terminal.sexy or Windows Terminal scheme import breaks |
 | `ui/lib/dashicons.test.ts` | Dashboard Icons lookup breaks |
 | `ui/lib/serial.test.ts` | the one-run-at-a-time helper breaks |
+| `ui/lib/pick.test.ts` | picking rows in a file panel (click, Ctrl, Shift, keys, a refresh) breaks |
 | `scripts/changelog.test.mjs` | commit bodies stop turning into release-note items |
 | `ui/lib/coop.test.ts` | Co-op passcodes, member colours, pacing, throttling or selection rows break |
 | `scripts/private.test.mjs` | a tracked file holds a home folder's path, a private key, a certificate or a token |
@@ -54,6 +55,7 @@ Ignored tests (run by name with `-- --ignored --nocapture`):
 | `ssh::tests::finds_the_shells_folder` | the shell's folder read over a real SSH connection | `XTERMIUM_TEST_SSH=<user@host> cargo test finds_the_shells_folder -- --ignored --nocapture` |
 | `ssh::tests::bench_ciphers` | throughput per SSH cipher, to choose the default order | `cargo test --release bench_ciphers -- --ignored --nocapture` |
 | `files::tests::smb_live` | SMB against a real Windows host with its saved RDP session's login; writes, reads back, renames and deletes one file in `C:\Windows\Temp` | `XT_SMB_HOST=<host> cargo test smb_live -- --ignored --nocapture` |
+| `files::tests::smb_folders_live` | recursive copy, move, delete and download on SMB, and that no walk goes through a link to a folder; against a Samba behind an SSH server with two shares `files` and `other` | `XT_SMB_VIA=<user>:<password>@<host>:<port> cargo test smb_folders_live -- --ignored --nocapture` |
 
 ## Visual check (summary)
 

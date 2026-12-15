@@ -2,35 +2,85 @@
 //! of its own to the desktop's host), and SMB for RDP tabs (the Windows host's shares). The UI's panel sends commands; every change is published back
 //! as a `files` event carrying the whole state. Paths are `/`-separated; on SMB the first part
 //! is the share and `/` lists the shares.
+//!
+//! Downloads, uploads, copies, moves and deletes are jobs, done one after another in the order
+//! they were asked for, whole folders included. `copy_tree` is behind every copy, whichever side
+//! (`Side`) each end is on.
 
 use crate::config::Endpoint;
 use crate::prompt::Prompter;
 use crate::ssh::Ctl;
 use russh_sftp::client::SftpSession;
 use serde::{Deserialize, Serialize};
-use smb2::{ClientConfig, SmbClient, Tree};
-use std::collections::HashMap;
+use russh_sftp::client::error::Error as SftpError;
+use russh_sftp::protocol::{FileAttributes, OpenFlags, StatusCode};
+use smb2::{ClientConfig, ErrorKind, RenameOptions, SmbClient, Tree};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc::UnboundedSender;
 
-#[derive(Serialize, Clone)]
+#[derive(Serialize, Clone, Default)]
 struct Entry {
     name: String,
     dir: bool,
     size: u64,
     date: String,
+    /// A symlink (or a junction): told apart so nothing recursive goes through it.
+    link: bool,
+    /// When it last changed, in Unix seconds (0: the server didn't say).
+    #[serde(skip)]
+    secs: u64,
+    /// Its Unix mode, type and permissions (0 on SMB, or when the server didn't say).
+    #[serde(skip)]
+    mode: u32,
+    /// Its file number, where a recursive job's SMB listing has it (`Fs::children`).
+    #[serde(skip)]
+    id: Option<u64>,
+}
+
+impl Entry {
+    fn sftp(name: String, m: &FileAttributes) -> Self {
+        let mode = m.permissions.unwrap_or_default();
+        let date = m.mtime.map(date).unwrap_or_default();
+        Self { name, dir: m.is_dir(), size: m.len(), date, link: m.is_symlink(), secs: m.mtime.unwrap_or_default() as u64, mode, id: None }
+    }
+
+    fn dated(link: bool, name: String, dir: bool, size: u64, modified: Option<SystemTime>) -> Self {
+        let secs = modified.and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
+        let date = if secs > 0 { date(secs as u32) } else { String::new() };
+        Self { name, dir, size, date, link, secs, ..Default::default() }
+    }
+
+    /// Neither a file, a folder nor a link: a socket or a device, which may never end.
+    fn special(&self) -> bool {
+        !matches!(self.mode & 0o170000, 0 | 0o040000 | 0o100000 | 0o120000)
+    }
+}
+
+/// What a job does, as its row in the panel says it.
+#[derive(Serialize, Clone, Copy, PartialEq)]
+#[serde(rename_all = "lowercase")]
+enum What {
+    Download,
+    Upload,
+    Copy,
+    Move,
+    Delete,
 }
 
 struct Transfer {
-    upload: bool,
+    what: What,
     label: String,
+    /// Its turn has come: jobs run one at a time.
+    started: bool,
+    /// Bytes, or for a delete the files and folders gone.
     done: Arc<AtomicU64>,
-    total: u64,
+    total: Arc<AtomicU64>,
     /// None while running; Some(Ok(message)) or Some(Err(message)) when finished.
     result: Option<Result<String, String>>,
 }
@@ -42,6 +92,8 @@ struct State {
     entries: Vec<Entry>,
     error: String,
     transfers: Vec<Arc<Mutex<Transfer>>>,
+    /// Held by the job running: the next ones wait for it, in the order they came.
+    queue: Arc<tokio::sync::Mutex<()>>,
     /// Operations whose listing is on its way: a slow host's can take seconds.
     listing: usize,
 }
@@ -68,25 +120,44 @@ struct Progress {
 
 #[derive(Serialize, Clone)]
 struct TransferView {
-    upload: bool,
+    what: What,
     label: String,
+    started: bool,
     done: u64,
     total: u64,
     ok: Option<bool>,
     message: String,
 }
 
+/// Every path but a new folder's is a full one, so a folder changed meanwhile can't point a
+/// command elsewhere.
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "lowercase")]
 pub enum Cmd {
     Cd { path: String },
+    /// A link: gone into when it leads to a folder, else downloaded.
+    Open { path: String },
     Mkdir { name: String },
     Rename { from: String, to: String },
-    Delete { name: String, dir: bool },
-    Download { name: String, size: u64 },
-    Upload { paths: Vec<String> },
+    Delete { paths: Vec<String> },
+    Download { paths: Vec<String> },
+    Upload { paths: Vec<String>, to: String, #[serde(default)] clash: Clash },
+    /// Copies, or with `cut` moves, `paths` on tab `from` into the folder `to` on this one.
+    /// Between two tabs it always copies.
+    Paste { from: u32, paths: Vec<String>, to: String, cut: bool, #[serde(default)] clash: Clash },
     Clear,
     Dismiss,
+}
+
+/// What happens to something that arrives where its name is taken.
+#[derive(Deserialize, Default, Clone, Copy, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum Clash {
+    /// Both stay: the one arriving becomes "name (1)".
+    #[default]
+    Keep,
+    /// A file is overwritten; a folder takes the arriving one's contents in.
+    Replace,
 }
 
 /// Where the files are.
@@ -169,15 +240,7 @@ impl Fs {
                 .await
                 .map_err(|e| e.to_string())?
                 .filter(|e| e.file_name() != "." && e.file_name() != "..")
-                .map(|e| {
-                    let m = e.metadata();
-                    Entry {
-                        name: e.file_name(),
-                        dir: m.is_dir(),
-                        size: m.len(),
-                        date: m.mtime.map(date).unwrap_or_default(),
-                    }
-                })
+                .map(|e| Entry::sftp(e.file_name(), &e.metadata()))
                 .collect(),
             Fs::Smb(smb) => match split_share(path) {
                 None => {
@@ -199,21 +262,20 @@ impl Fs {
                             names.push(share);
                         }
                     }
-                    names.into_iter().map(|name| Entry { name, dir: true, size: 0, date: String::new() }).collect()
+                    names.into_iter().map(|name| Entry { name, dir: true, ..Default::default() }).collect()
                 }
                 Some((share, rest)) => smb
                     .on(share, async |c, t| c.list_directory(t, rest).await)
                     .await?
                     .into_iter()
                     .filter(|e| e.name != "." && e.name != "..")
-                    .map(|e| {
-                        let secs = e.modified.to_system_time().and_then(|t| t.duration_since(UNIX_EPOCH).ok());
-                        let date = secs.map(|d| date(d.as_secs() as u32)).unwrap_or_default();
-                        Entry { name: e.name, dir: e.is_directory, size: e.size, date }
-                    })
+                    .map(|e| Entry::dated(e.is_link(), e.name, e.is_directory, e.size, e.modified.to_system_time()))
                     .collect(),
             },
         };
+        // A name with a `/` in it can't be one thing in this folder, whatever a hostile server
+        // says: let through, a recursive delete or copy would work on a path outside it.
+        entries.retain(|e| !e.name.is_empty() && !e.name.contains(['/', '\0']));
         entries.sort_by(|a, b| b.dir.cmp(&a.dir).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
         Ok(entries)
     }
@@ -238,37 +300,169 @@ impl Fs {
         }
     }
 
-    // ponytail: non-recursive; deleting a non-empty folder reports the server's error.
-    async fn delete(&self, path: &str, dir: bool) -> Result<(), String> {
+    /// One file, empty folder or link. A link goes itself, never what it leads to.
+    async fn delete(&self, path: &str, dir: bool, link: bool) -> Result<(), String> {
         match self {
-            Fs::Sftp(s, _) if dir => s.remove_dir(path).await.map_err(|e| e.to_string()),
+            Fs::Sftp(s, _) if dir && !link => s.remove_dir(path).await.map_err(|e| e.to_string()),
             Fs::Sftp(s, _) => s.remove_file(path).await.map_err(|e| e.to_string()),
             Fs::Smb(smb) => {
                 let (share, p) = in_share(path)?;
-                if dir {
-                    smb.on(share, async |c, t| c.delete_directory(t, p).await).await
-                } else {
-                    smb.on(share, async |c, t| c.delete_file(t, p).await).await
-                }
+                smb.on(share, async |c, t| match (link, dir) {
+                    (true, _) => c.delete_link(t, p).await,
+                    (_, true) => c.delete_directory(t, p).await,
+                    _ => c.delete_file(t, p).await,
+                })
+                .await
             }
         }
     }
 
-    async fn download(&self, remote: &str, local: &Path, done: &AtomicU64, progress: impl Fn()) -> Result<(), String> {
+    /// What is at `path`, None for nothing. `follow`: a link counts as what it leads to.
+    async fn stat(&self, path: &str, follow: bool) -> Result<Option<Entry>, String> {
+        let name = last(path).to_string();
+        match self {
+            Fs::Sftp(s, _) => match if follow { s.metadata(path).await } else { s.symlink_metadata(path).await } {
+                Ok(m) => Ok(Some(Entry::sftp(name, &m))),
+                Err(SftpError::Status(e)) if e.status_code == StatusCode::NoSuchFile => Ok(None),
+                Err(e) => Err(e.to_string()),
+            },
+            Fs::Smb(smb) => {
+                let (share, p) = in_share(path)?;
+                if p.is_empty() {
+                    return Ok(Some(Entry { name, dir: true, ..Default::default() }));
+                }
+                let info = smb
+                    .on(share, async |c, t| match c.stat(t, p).await {
+                        Ok(i) => Ok(Some(i)),
+                        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+                        Err(e) => Err(e),
+                    })
+                    .await?;
+                let Some(i) = info else { return Ok(None) };
+                let mut e = Entry::dated(i.is_link(), name, i.is_directory, i.size, i.modified.to_system_time());
+                if follow && e.link {
+                    // Samba calls a link a file whichever way it leads: one that lists is a folder.
+                    e.dir = e.dir || smb.on(share, async |c, t| c.list_directory(t, p).await).await.is_ok();
+                    e.link = false;
+                }
+                Ok(Some(e))
+            }
+        }
+    }
+
+    /// A folder's entries for something recursive. One left with `link` is not to be gone into:
+    /// with `follow` a link to a file counts as that file, and only links to folders (and broken
+    /// ones) stay links, so a loop of links is never walked. On SMB, with the file numbers of the
+    /// folder (`.`) and of the one it's in (`..`): see `walk`.
+    async fn children(&self, path: &str, follow: bool) -> Result<(Vec<Entry>, Ids), String> {
+        let Fs::Smb(smb) = self else {
+            let mut all = self.list(path).await?;
+            for e in all.iter_mut().filter(|e| follow && e.link) {
+                if let Ok(Some(to)) = self.stat(&join(path, &e.name), true).await
+                    && !to.dir
+                {
+                    *e = to;
+                }
+            }
+            return Ok((all, [None; 2]));
+        };
+        let (share, p) = in_share(path)?;
+        let numbered = smb2::ListOptions::new().index_numbers(true);
+        let all = smb.on(share, async |c, t| c.list_directory_with(t, p, numbered).await).await?;
+        let id = |n: &str| all.iter().find(|e| e.name == n).and_then(|e| e.index_number);
+        let ids = [id("."), id("..")];
+        let all = all
+            .into_iter()
+            .filter(|e| e.name != "." && e.name != ".." && !e.name.is_empty() && !e.name.contains(['/', '\0']))
+            .map(|e| Entry { id: e.index_number, ..Entry::dated(e.is_link(), e.name, e.is_directory, e.size, e.modified.to_system_time()) })
+            .collect();
+        Ok((all, ids))
+    }
+
+    /// The path with every link in it followed, to tell whether two paths are one place.
+    async fn real(&self, path: &str) -> String {
+        match self {
+            Fs::Sftp(s, _) => s.canonicalize(path).await.unwrap_or_else(|_| path.into()),
+            // Windows names are the same in any case.
+            Fs::Smb(_) => format!("/{}", path.trim_matches('/').to_lowercase()),
+        }
+    }
+
+    /// Renames, or says (false) that the server can't between these two places: other shares, or
+    /// other file systems on an SFTP server, which answers those with a plain "failure".
+    async fn rename_across(&self, from: &str, to: &str) -> Result<bool, String> {
+        match self {
+            Fs::Sftp(s, _) => match s.rename(from, to).await {
+                Ok(()) => Ok(true),
+                Err(SftpError::Status(e)) if matches!(e.status_code, StatusCode::Failure | StatusCode::OpUnsupported) => Ok(false),
+                Err(e) => Err(e.to_string()),
+            },
+            Fs::Smb(_) => self.rename_smb(from, to, RenameOptions::new()).await,
+        }
+    }
+
+    async fn rename_smb(&self, from: &str, to: &str, how: RenameOptions) -> Result<bool, String> {
+        let Fs::Smb(smb) = self else { return Ok(false) };
+        let ((share, a), (other, b)) = (in_share(from)?, in_share(to)?);
+        if !share.eq_ignore_ascii_case(other) {
+            return Ok(false);
+        }
+        smb.on(share, async |c, t| match c.rename_with(t, a, b, how).await {
+            Ok(()) => Ok(true),
+            // STATUS_NOT_SAME_DEVICE: another volume under one share.
+            Err(e) if e.status().is_some_and(|s| s.0 == 0xC000_00D4) => Ok(false),
+            Err(e) => Err(e),
+        })
+        .await
+    }
+
+    /// The same onto a file that is there, which is gone only once that worked.
+    async fn rename_over(&self, from: &str, to: &str) -> Result<bool, String> {
+        match self {
+            Fs::Sftp(s, _) => {
+                match s.posix_rename(from, to).await {
+                    Ok(true) => return Ok(true),
+                    Ok(false) => {}
+                    Err(SftpError::Status(e)) if e.status_code == StatusCode::Failure => return Ok(false),
+                    Err(e) => return Err(e.to_string()),
+                }
+                let aside = format!("{to}.xtermium-old");
+                s.rename(to, &aside).await.map_err(|e| e.to_string())?;
+                match self.rename_across(from, to).await {
+                    Ok(true) => s.remove_file(&aside).await.map(|()| true).map_err(|e| e.to_string()),
+                    no => {
+                        let _ = s.rename(&aside, to).await;
+                        no
+                    }
+                }
+            }
+            Fs::Smb(_) => self.rename_smb(from, to, RenameOptions::new().replace_if_exists(true)).await,
+        }
+    }
+
+    async fn download(&self, remote: &str, local: &Path, m: &Meter<'_>) -> Result<u64, String> {
         let dst = tokio::fs::File::create(local).await.map_err(|e| e.to_string())?;
+        self.read_into(remote, tokio::io::BufWriter::with_capacity(4 << 20, dst), m).await
+    }
+
+    async fn upload(&self, local: &Path, remote: &str, m: &Meter<'_>) -> Result<u64, String> {
+        let src = tokio::fs::File::open(local).await.map_err(|e| e.to_string())?;
+        self.write_from(src, remote, 0, m).await
+    }
+
+    /// Reads the file `remote` into `dst`: how many bytes it was.
+    async fn read_into(&self, remote: &str, mut dst: impl AsyncWrite + Unpin, m: &Meter<'_>) -> Result<u64, String> {
         match self {
             Fs::Sftp(s, _) => {
                 let src = s.open(remote).await.map_err(|e| e.to_string())?;
-                copy(src, dst, done, progress).await.map_err(|e| e.to_string())
+                copy(src, dst, m).await.map_err(|e| e.to_string())
             }
             Fs::Smb(smb) => {
                 let (share, p) = in_share(remote)?;
                 // The reader doesn't hold the session: browsing goes on during the download.
                 let r = smb.on(share, async |c, t| c.open_file_reader(t, p).await).await?;
-                let mut dst = tokio::io::BufWriter::with_capacity(4 << 20, dst);
-                let (size, mut at, mut last) = (r.size(), 0u64, Instant::now());
-                let err = |e: smb2::Error| e.to_string();
-                while at < size {
+                let (size, mut at) = (r.size(), 0u64);
+                'file: while at < size {
                     // Four reads in flight hide most of the round trip on distant links.
                     let base = at;
                     let o = move |i: u64| base + i * CHUNK;
@@ -282,53 +476,532 @@ impl Fs {
                         if o(i as u64) >= size {
                             break;
                         }
-                        let part = part.map_err(err)?;
+                        let part = part.map_err(|e| e.to_string())?;
                         if part.is_empty() {
-                            at = size;
-                            break;
+                            break 'file;
                         }
                         dst.write_all(&part).await.map_err(|e| e.to_string())?;
-                        done.fetch_add(part.len() as u64, Relaxed);
+                        m.add(part.len() as u64);
                         at = o(i as u64) + part.len() as u64;
-                    }
-                    if last.elapsed() > Duration::from_millis(100) {
-                        last = Instant::now();
-                        progress();
                     }
                 }
                 let _ = r.close().await;
-                dst.shutdown().await.map_err(|e| e.to_string())
+                dst.shutdown().await.map_err(|e| e.to_string())?;
+                Ok(at)
             }
         }
     }
 
-    async fn upload(&self, local: &Path, remote: &str, done: &AtomicU64, progress: impl Fn()) -> Result<(), String> {
-        let mut src = tokio::fs::File::open(local).await.map_err(|e| e.to_string())?;
+    /// Writes all of `src` to the file `remote`. `mode`: the permissions a new one gets (0: the
+    /// server's usual ones), from the start, so a private file's copy is never open to others.
+    async fn write_from(&self, mut src: impl AsyncRead + Unpin, remote: &str, mode: u32, m: &Meter<'_>) -> Result<u64, String> {
         match self {
             Fs::Sftp(s, _) => {
-                let dst = s.create(remote).await.map_err(|e| e.to_string())?;
-                copy(src, dst, done, progress).await.map_err(|e| e.to_string())
+                let flags = OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE;
+                let dst = s.open_with_flags_and_attributes(remote, flags, permissions(mode)).await.map_err(|e| e.to_string())?;
+                copy(src, dst, m).await.map_err(|e| e.to_string())
             }
             Fs::Smb(smb) => {
                 let (share, p) = in_share(remote)?;
                 let mut w = smb.on(share, async |c, t| c.create_file_writer(t, p).await).await?;
                 let mut buf = vec![0u8; CHUNK as usize];
-                let mut last = Instant::now();
                 loop {
                     let n = src.read(&mut buf).await.map_err(|e| e.to_string())?;
                     if n == 0 {
                         break;
                     }
                     w.write_chunk(&buf[..n]).await.map_err(|e| e.to_string())?;
-                    done.fetch_add(n as u64, Relaxed);
-                    if last.elapsed() > Duration::from_millis(100) {
-                        last = Instant::now();
-                        progress();
-                    }
+                    m.add(n as u64);
                 }
-                w.finish().await.map(|_| ()).map_err(|e| e.to_string())
+                w.finish().await.map_err(|e| e.to_string())
             }
         }
+    }
+
+    /// Copies a file within the server, its bytes never coming here. None: it can't.
+    // ponytail: SMB only. SFTP has `copy-data` (OpenSSH 9), which russh-sftp's session doesn't
+    // offer, so those copies come through this computer until it does.
+    async fn copy_inside(&self, from: &str, to: &str, m: &Meter<'_>) -> Result<Option<u64>, String> {
+        let Fs::Smb(smb) = self else { return Ok(None) };
+        let ((share, a), (other, b)) = (in_share(from)?, in_share(to)?);
+        if !share.eq_ignore_ascii_case(other) {
+            return Ok(None);
+        }
+        // A connection handle of its own, so browsing goes on meanwhile.
+        let (mut conn, tree) = smb.on(share, async |c, t| Ok((c.connection_for(t)?, t.clone()))).await?;
+        match tree.server_side_copy_file(&mut conn, a, b).await {
+            Ok(n) => {
+                m.add(n);
+                Ok(Some(n))
+            }
+            Err(e) if e.kind() == ErrorKind::Unsupported => Ok(None),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+}
+
+/// Attributes that set only the permissions, or nothing for 0.
+fn permissions(mode: u32) -> FileAttributes {
+    FileAttributes { permissions: (mode != 0).then_some(mode & 0o777), ..Default::default() }
+}
+
+/// How far a job is, and whom to tell, at most every 100 ms.
+struct Meter<'a> {
+    done: &'a AtomicU64,
+    total: &'a AtomicU64,
+    tick: &'a (dyn Fn() + Send + Sync),
+    last: Mutex<Instant>,
+}
+
+impl<'a> Meter<'a> {
+    fn new(done: &'a AtomicU64, total: &'a AtomicU64, tick: &'a (dyn Fn() + Send + Sync)) -> Self {
+        Self { done, total, tick, last: Mutex::new(Instant::now()) }
+    }
+
+    fn add(&self, n: u64) {
+        self.done.fetch_add(n, Relaxed);
+        {
+            let mut last = self.last.lock().unwrap();
+            if last.elapsed() <= Duration::from_millis(100) {
+                return;
+            }
+            *last = Instant::now();
+        }
+        (self.tick)();
+    }
+}
+
+/// One end of a copy: this computer, or a server. Paths are text on both.
+#[derive(Clone)]
+enum Side {
+    Local,
+    Remote(Arc<Fs>),
+}
+
+impl Side {
+    fn smb(&self) -> bool {
+        matches!(self, Side::Remote(fs) if matches!(**fs, Fs::Smb(_)))
+    }
+
+    async fn stat(&self, path: &str, follow: bool) -> Result<Option<Entry>, String> {
+        match self {
+            Side::Local => Ok(local_entry(Path::new(path), follow)),
+            Side::Remote(fs) => fs.stat(path, follow).await,
+        }
+    }
+
+    async fn children(&self, path: &str, follow: bool) -> Result<(Vec<Entry>, Ids), String> {
+        match self {
+            Side::Local => Ok(std::fs::read_dir(path)
+                .map_err(|e| e.to_string())?
+                .flatten()
+                .filter_map(|e| match local_entry(&e.path(), false)? {
+                    l if l.link && follow => local_entry(&e.path(), true).filter(|to| !to.dir).or(Some(l)),
+                    l => Some(l),
+                })
+                .collect::<Vec<_>>())
+            .map(|all| (all, [None; 2])),
+            Side::Remote(fs) => fs.children(path, follow).await,
+        }
+    }
+
+    fn join(&self, dir: &str, name: &str) -> String {
+        match self {
+            Side::Local => Path::new(dir).join(name).to_string_lossy().into_owned(),
+            Side::Remote(_) => join(dir, name),
+        }
+    }
+
+    /// Where `name`, from a listing on the other side, goes in `dir` here.
+    fn place(&self, dir: &str, name: &str) -> Result<String, String> {
+        match self {
+            // Never outside `dir`, and never over another file: two names may become one here.
+            Side::Local => Ok(unique(Path::new(dir).join(local_name(name))).to_string_lossy().into_owned()),
+            Side::Remote(_) if self.smb() && name.contains('\\') => Err("a Windows share can't hold a name with a \\ in it".into()),
+            Side::Remote(_) => Ok(join(dir, name)),
+        }
+    }
+
+    async fn mkdir(&self, path: &str, mode: u32) -> Result<(), String> {
+        match self {
+            Side::Local => std::fs::create_dir(path).map_err(|e| e.to_string()),
+            Side::Remote(fs) => {
+                fs.mkdir(path).await?;
+                if let Fs::Sftp(s, _) = &**fs
+                    && mode != 0
+                {
+                    // As private as the original, but ours to write in. A server that won't is fine.
+                    let _ = s.set_metadata(path, permissions(mode | 0o700)).await;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// What is at `path` on this computer. What's neither a file nor a folder (a link when not
+/// followed, a pipe, which would hang a read) counts as a link: not to be gone into.
+fn local_entry(path: &Path, follow: bool) -> Option<Entry> {
+    let m = if follow { std::fs::metadata(path) } else { std::fs::symlink_metadata(path) }.ok()?;
+    Some(Entry::dated(!m.is_dir() && !m.is_file(), file_name(&path.to_string_lossy()), m.is_dir(), m.len(), m.modified().ok()))
+}
+
+/// The deepest a recursive job goes, and the most it takes in: past any real tree, so a server
+/// that makes up folders without end runs out of them.
+const DEEPEST: usize = 64;
+const MOST: usize = 1_000_000;
+
+struct Node {
+    /// The index of the folder it's in (the first node's own: itself).
+    parent: usize,
+    depth: usize,
+    path: String,
+    e: Entry,
+    /// A folder's file number, where the server says.
+    id: Option<u64>,
+}
+
+/// A folder's file number (`.`) and the one of the folder it's in (`..`), where the server says.
+type Ids = [Option<u64>; 2];
+
+/// Something and everything under it, each folder before what's in it, and what couldn't be listed.
+struct Walked {
+    nodes: Vec<Node>,
+    failed: Vec<String>,
+}
+
+/// Samba before 4.23 lists a link to a folder as that folder, and says nothing of it asked about
+/// it alone; walking through one, a delete would empty a folder somewhere else. A folder's `..` is
+/// the folder it's in, unless it was reached through a link: where the server numbers its files,
+/// that tells, but for a link beside what it leads to; so without `follow`, the folder the walk
+/// starts in counts as a link if another beside it has its number.
+async fn walk(side: &Side, path: &str, e: Entry, follow: bool) -> Result<Walked, String> {
+    let mut first = Node { parent: 0, depth: 0, path: path.into(), e, id: None };
+    if !follow && first.e.dir && side.smb() && !in_share(path)?.1.is_empty() {
+        let (all, [dot, _]) = side.children(parent(path), false).await?;
+        let me = all.iter().find(|e| e.name == first.e.name).and_then(|e| e.id);
+        first.e.link |= me.is_some() && all.iter().filter(|e| e.id == me).count() > 1;
+        first.id = dot;
+    }
+    let mut nodes = vec![first];
+    let mut failed = vec![];
+    let mut i = 0;
+    while i < nodes.len() {
+        let n = &nodes[i];
+        if n.e.dir && !n.e.link {
+            let (at, depth) = (n.path.clone(), n.depth + 1);
+            if depth > DEEPEST {
+                return Err(format!("folders more than {DEEPEST} deep"));
+            }
+            // The first node's `id` is the number of the folder it's in.
+            let above = if i == 0 { n.id } else { nodes[n.parent].id };
+            match side.children(&at, follow).await {
+                Ok((_, [_, Some(up)])) if above.is_some_and(|a| a != up) => nodes[i].e.link = true,
+                Ok((all, [id, _])) => {
+                    nodes[i].id = id;
+                    let own = |e: Entry| Node { parent: i, depth, path: side.join(&at, &e.name), e, id: None };
+                    nodes.extend(all.into_iter().map(own));
+                }
+                Err(e) => failed.push(format!("{at}: {e}")),
+            }
+            if nodes.len() > MOST {
+                return Err(format!("more than {MOST} files and folders"));
+            }
+        }
+        i += 1;
+    }
+    Ok(Walked { nodes, failed })
+}
+
+/// How a copy went; what failed is in `from.failed`.
+struct Copied {
+    from: Walked,
+    /// Links to folders, and things that are no files, left out.
+    skipped: usize,
+    /// Files whose size changed while they were read.
+    changed: usize,
+}
+
+impl Copied {
+    /// What the job's row says: `ok`, or what failed.
+    fn verdict(&self, ok: String) -> Result<String, String> {
+        match (self.from.failed.len(), self.skipped) {
+            (0, 0) => Ok(ok),
+            (0, n) => Ok(format!("{ok}; {n} left out (links to folders, or no files)")),
+            _ => Err(failures(&self.from.failed)),
+        }
+    }
+}
+
+/// The first few of them, and how many more.
+fn failures(all: &[String]) -> String {
+    let more = all.len().saturating_sub(3);
+    let first = all[..all.len() - more].join("; ");
+    if more > 0 { format!("{first}; and {more} more") } else { first }
+}
+
+/// Copies `path`, a file or a folder with everything in it, to `target`. One failure doesn't stop
+/// the rest. `replace`: `target` may be there, and files in it are overwritten and folders merged;
+/// otherwise the caller made sure it isn't.
+async fn copy_tree(from: &Side, to: &Side, path: &str, target: &str, replace: bool, m: &Meter<'_>) -> Result<Copied, String> {
+    let root = from.stat(path, true).await?.ok_or("it isn't there any more")?;
+    if root.link || root.special() {
+        return Err("it is neither a file nor a folder".into());
+    }
+    let mut r = Copied { from: walk(from, path, root, true).await?, skipped: 0, changed: 0 };
+    let left_out = |e: &Entry| e.link || e.special();
+    m.total.store(r.from.nodes.iter().filter(|n| !n.e.dir && !left_out(&n.e)).map(|n| n.e.size).sum(), Relaxed);
+    (m.tick)();
+    // Where each went (None: it didn't), and whether it's a folder that was there before.
+    let mut at: Vec<Option<(String, bool)>> = vec![];
+    let mut taken = HashSet::new();
+    for (i, n) in r.from.nodes.iter().enumerate() {
+        let (dst, look) = match at.get(n.parent) {
+            None => (Ok(target.to_string()), replace),
+            Some(Some((dir, was))) => (to.place(dir, &n.e.name), *was),
+            // Its folder failed, and that was said.
+            Some(None) => {
+                at.push(None);
+                continue;
+            }
+        };
+        if left_out(&n.e) {
+            r.skipped += 1;
+            at.push(None);
+            continue;
+        }
+        let put = async {
+            let dst = dst?;
+            // A Windows share takes "A" and "a" for one name: the second would overwrite the first.
+            if !taken.insert(if to.smb() { dst.to_lowercase() } else { dst.clone() }) {
+                return Err("another file has that name there".to_string());
+            }
+            let old = if look { to.stat(&dst, true).await? } else { None };
+            match &old {
+                Some(o) if o.dir != n.e.dir => Err(format!("{dst} is a {} there", if o.dir { "folder" } else { "file" })),
+                Some(_) if n.e.dir => Ok((dst, true, n.e.size)),
+                None if n.e.dir => to.mkdir(&dst, n.e.mode).await.map(|()| (dst, false, n.e.size)),
+                // Opened for writing, the source itself would be emptied before it was read.
+                Some(o) if same_file(from, to, n, &dst, o).await => Err("the same file is there already".into()),
+                _ => match copy_file(from, to, n, &dst, m).await {
+                    Ok(size) => Ok((dst, false, size)),
+                    Err(e) => {
+                        // Half a file is nothing to keep, but what was there before isn't ours.
+                        if old.is_none() {
+                            let _ = match to {
+                                Side::Local => std::fs::remove_file(&dst).map_err(|e| e.to_string()),
+                                Side::Remote(fs) => fs.delete(&dst, false, false).await,
+                            };
+                        }
+                        Err(e)
+                    }
+                },
+            }
+        };
+        match put.await {
+            Ok((dst, was, size)) => {
+                r.changed += usize::from(size != n.e.size);
+                at.push(Some((dst, was)));
+            }
+            Err(e) => {
+                r.from.failed.push(if i == 0 { e } else { format!("{}: {e}", n.path) });
+                at.push(None);
+            }
+        }
+    }
+    Ok(r)
+}
+
+/// Whether `n` is the file `there` at `dst`, reached by another path: through a link, another share
+/// or another tab on the same host. Two tabs' hosts can't be told apart, so between them a file of
+/// the same name, size and time counts as the same.
+async fn same_file(from: &Side, to: &Side, n: &Node, dst: &str, there: &Entry) -> bool {
+    match (from, to) {
+        (Side::Remote(a), Side::Remote(b)) if Arc::ptr_eq(a, b) => match &**a {
+            Fs::Sftp(..) => a.real(&n.path).await == a.real(dst).await,
+            Fs::Smb(smb) => {
+                let id = async |path: &str| {
+                    let (share, p) = in_share(path).ok()?;
+                    smb.on(share, async |c, t| c.stat_with_identity(t, p).await).await.ok()?.1
+                };
+                let one = id(&n.path).await;
+                one.is_some() && one == id(dst).await
+            }
+        },
+        (Side::Remote(_), Side::Remote(_)) => (there.size, there.secs) == (n.e.size, n.e.secs),
+        _ => false,
+    }
+}
+
+/// Copies one file: how many bytes it was. A copy on a server is checked to be whole.
+async fn copy_file(from: &Side, to: &Side, n: &Node, dst: &str, m: &Meter<'_>) -> Result<u64, String> {
+    let (a, b) = match (from, to) {
+        (Side::Remote(a), Side::Local) => return a.download(&n.path, Path::new(dst), m).await,
+        (Side::Local, Side::Remote(b)) => return b.upload(Path::new(&n.path), dst, m).await,
+        (Side::Remote(a), Side::Remote(b)) => (a, b),
+        (Side::Local, Side::Local) => return Err("both ends are this computer".into()),
+    };
+    let inside = if Arc::ptr_eq(a, b) { a.copy_inside(&n.path, dst, m).await? } else { None };
+    let size = match inside {
+        Some(size) => size,
+        None => {
+            let (w, r) = tokio::io::duplex(1 << 20);
+            let (done, total) = Default::default();
+            let quiet = Meter::new(&done, &total, &|| {});
+            // A read that fails ends both: the writer alone would take it for the file's end.
+            tokio::try_join!(a.read_into(&n.path, w, m), b.write_from(r, dst, n.e.mode, &quiet))?.0
+        }
+    };
+    match b.stat(dst, true).await?.map_or(0, |e| e.size) {
+        there if there == size => Ok(size),
+        there => Err(format!("only {there} of {size} bytes arrived")),
+    }
+}
+
+/// Deletes these, what's in a folder before the folder, and returns what wouldn't go.
+async fn delete_nodes(fs: &Fs, nodes: &[Node], m: &Meter<'_>) -> Vec<String> {
+    let mut failed = vec![];
+    // Folders something stayed in: they can't go either, and needn't be reported too.
+    let mut kept = HashSet::new();
+    for (i, n) in nodes.iter().enumerate().rev() {
+        if kept.contains(&i) {
+            kept.insert(n.parent);
+        } else if let Err(e) = fs.delete(&n.path, n.e.dir, n.e.link).await {
+            failed.push(format!("{}: {e}", n.path));
+            kept.insert(n.parent);
+        }
+        m.add(1);
+    }
+    failed
+}
+
+async fn delete_tree(fs: &Arc<Fs>, path: &str, m: &Meter<'_>) -> Result<(), String> {
+    not_a_share(fs, path)?;
+    let root = fs.stat(path, false).await?.ok_or("it isn't there any more")?;
+    let w = walk(&Side::Remote(fs.clone()), path, root, false).await?;
+    m.total.store(w.nodes.len() as u64, Relaxed);
+    let mut failed = w.failed;
+    failed.extend(delete_nodes(fs, &w.nodes, m).await);
+    if failed.is_empty() { Ok(()) } else { Err(failures(&failed)) }
+}
+
+/// Moves `from` to `to` on one server. `replace`: a file at `to` gives way, and a folder there
+/// takes the other's contents in.
+async fn move_tree(fs: &Arc<Fs>, from: &str, to: &str, replace: bool, m: &Meter<'_>) -> Result<(), String> {
+    not_a_share(fs, from)?;
+    let mut todo = vec![(from.to_string(), to.to_string())];
+    let (mut merged, mut failed) = (vec![], vec![]);
+    while let Some((a, b)) = todo.pop() {
+        let one = async {
+            let src = fs.stat(&a, false).await?.ok_or("it isn't there any more")?;
+            let Some(old) = fs.stat(&b, false).await? else { return move_one(fs, &a, &b, false, m).await };
+            let folder = |e: &Entry| e.dir && !e.link;
+            match (folder(&src), folder(&old)) {
+                _ if !replace => Err("there is something of that name there".to_string()),
+                (true, true) => {
+                    todo.extend(fs.list(&a).await?.iter().map(|e| (join(&a, &e.name), join(&b, &e.name))));
+                    merged.push(a.clone());
+                    Ok(())
+                }
+                (false, false) => move_one(fs, &a, &b, true, m).await,
+                (_, dir) => Err(format!("{b} is a {} there", if dir { "folder" } else { "file" })),
+            }
+        };
+        if let Err(e) = one.await {
+            failed.push(format!("{a}: {e}"));
+        }
+        if merged.len() > MOST {
+            return Err(format!("more than {MOST} folders"));
+        }
+    }
+    // The folders emptied into others, the deepest first; one something stayed in stays too.
+    for dir in merged.iter().rev() {
+        if let Err(e) = fs.delete(dir, true, false).await
+            && failed.is_empty()
+        {
+            failed.push(format!("{dir}: {e}"));
+        }
+    }
+    if failed.is_empty() { Ok(()) } else { Err(failures(&failed)) }
+}
+
+/// Moves one thing to a name that's free, or a file onto another (`over`): a rename, or where the
+/// server can't, a copy whose source goes only once all of it has arrived.
+async fn move_one(fs: &Arc<Fs>, from: &str, to: &str, over: bool, m: &Meter<'_>) -> Result<(), String> {
+    if if over { fs.rename_over(from, to).await? } else { fs.rename_across(from, to).await? } {
+        return Ok(());
+    }
+    let side = Side::Remote(fs.clone());
+    let r = copy_tree(&side, &side, from, to, over, m).await?;
+    let why = match (&r.from.failed[..], r.skipped, r.changed) {
+        ([], 0, 0) => None,
+        ([], 0, _) => Some("it changed while it was copied".to_string()),
+        ([], n, _) => Some(format!("{n} links to folders (or no files) in it can't be moved there")),
+        (all, ..) => Some(failures(all)),
+    };
+    let (done, total) = Default::default();
+    let quiet = Meter::new(&done, &total, &|| {});
+    if let Some(why) = why {
+        // If `to` was free, what's there now is this copy.
+        if !over {
+            let _ = delete_tree(fs, to, &quiet).await;
+        }
+        return Err(why);
+    }
+    // Exactly what was copied: a file that came meanwhile stays, and its folder with it.
+    let left = delete_nodes(fs, &r.from.nodes, &quiet).await;
+    if left.is_empty() { Ok(()) } else { Err(format!("copied, but not all of the original would go: {}", failures(&left))) }
+}
+
+/// A whole share is never deleted, moved or renamed: its path inside the share is empty, which
+/// would mean everything in it.
+fn not_a_share(fs: &Fs, path: &str) -> Result<(), String> {
+    match fs {
+        Fs::Smb(_) if in_share(path)?.1.is_empty() => Err("that is a whole share".into()),
+        _ => Ok(()),
+    }
+}
+
+/// Copies (or with `cut`, on one server, moves) `path` into the folder `to`: where it ended up.
+async fn paste(from: &Arc<Fs>, fs: &Arc<Fs>, path: &str, to: &str, cut: bool, mut clash: Clash, m: &Meter<'_>) -> Result<String, String> {
+    let same = Arc::ptr_eq(from, fs);
+    if same {
+        let (dir, into) = (fs.real(parent(path)).await, fs.real(to).await);
+        // A link can be moved into the folder it leads to; copied, it is that folder.
+        let me = if cut { join(&dir, last(path)) } else { fs.real(path).await };
+        let me = if Side::Remote(fs.clone()).smb() { me.to_lowercase() } else { me };
+        if into == me || into.starts_with(&format!("{me}/")) {
+            return Err("a folder can't go into itself".into());
+        }
+        if into == dir {
+            if cut {
+                return Err("it is in that folder already".into());
+            }
+            clash = Clash::Keep;
+        }
+    }
+    let (target, replace) = place_top(fs, to, last(path), clash).await?;
+    if same && cut {
+        return move_tree(fs, path, &target, replace, m).await.map(|()| format!("moved to {target}"));
+    }
+    let r = copy_tree(&Side::Remote(from.clone()), &Side::Remote(fs.clone()), path, &target, replace, m).await?;
+    r.verdict(format!("copied to {target}"))
+}
+
+/// Where `name` goes in the folder `to`, and whether it may replace what's there.
+async fn place_top(fs: &Arc<Fs>, to: &str, name: &str, clash: Clash) -> Result<(String, bool), String> {
+    let target = Side::Remote(fs.clone()).place(to, name)?;
+    let Some(old) = fs.stat(&target, false).await? else { return Ok((target, false)) };
+    if clash == Clash::Replace {
+        return Ok((target, true));
+    }
+    let mut i = 1;
+    loop {
+        let target = join(to, &numbered(name, i, old.dir));
+        if fs.stat(&target, false).await?.is_none() {
+            return Ok((target, false));
+        }
+        i += 1;
     }
 }
 
@@ -424,10 +1097,11 @@ impl Browser {
                     Some(Err(m)) => (Some(false), m.clone()),
                 };
                 TransferView {
-                    upload: t.upload,
+                    what: t.what,
                     label: t.label.clone(),
+                    started: t.started,
                     done: t.done.load(Relaxed),
-                    total: t.total,
+                    total: t.total.load(Relaxed),
                     ok,
                     message,
                 }
@@ -472,8 +1146,10 @@ impl Browser {
             r if r.ends_with('/') => join(r, &name),
             r => r.to_string(),
         };
-        let (t, done) = self.transfer(true, name, size);
-        let r = fs.upload(local, &remote, &done, || self.publish_progress()).await;
+        let (t, done, total) = self.transfer(What::Upload, name, size);
+        t.lock().unwrap().started = true;
+        let tick = || self.publish_progress();
+        let r = fs.upload(local, &remote, &Meter::new(&done, &total, &tick)).await.map(drop);
         t.lock().unwrap().result = Some(r.clone().map(|()| format!("uploaded to {remote}")));
         self.publish();
         r.map(|()| serde_json::json!({ "uploaded": remote, "bytes": size }))
@@ -484,8 +1160,10 @@ impl Browser {
         let fs = self.fs().await?;
         let name = remote.rsplit('/').next().unwrap_or(remote);
         let local = if local.is_dir() { local.join(local_name(name)) } else { local.to_path_buf() };
-        let (t, done) = self.transfer(false, name.to_string(), 0);
-        let r = fs.download(remote, &local, &done, || self.publish_progress()).await;
+        let (t, done, total) = self.transfer(What::Download, name.to_string(), 0);
+        t.lock().unwrap().started = true;
+        let tick = || self.publish_progress();
+        let r = fs.download(remote, &local, &Meter::new(&done, &total, &tick)).await.map(drop);
         if r.is_err() {
             // What it started writing is no file to keep (empty, when the host had none).
             let _ = std::fs::remove_file(&local);
@@ -495,18 +1173,61 @@ impl Browser {
         r.map(|()| serde_json::json!({ "saved": local, "bytes": done.load(Relaxed) }))
     }
 
-    pub fn cmd(&self, c: Cmd) {
+    /// The names among `paths` that are taken in the folder `to`: the panel asks before anything
+    /// is replaced. `local`: the paths are this computer's.
+    pub async fn clashes(&self, to: &str, paths: &[String], local: bool) -> Result<Vec<String>, String> {
+        let fs = self.fs().await?;
+        // A Windows share's names are the same in any case.
+        let key = |n: &str| if matches!(*fs, Fs::Smb(_)) { n.to_lowercase() } else { n.to_string() };
+        let there: HashSet<String> = fs.list(to).await.map_err(|e| format!("{to}: {e}"))?.iter().map(|e| key(&e.name)).collect();
+        let names = paths.iter().map(|p| if local { file_name(p) } else { last(p).to_string() });
+        Ok(names.filter(|n| there.contains(&key(n))).collect())
+    }
+
+    /// `from`: the panel a paste takes its files from, when that isn't this one.
+    pub fn cmd(&self, c: Cmd, from: Option<Browser>) {
         match c {
             Cmd::Cd { path } => self.run(|_, _| async { Ok(()) }, Some(path)),
+            Cmd::Open { path } => {
+                let Some(fs) = self.state.lock().unwrap().fs.clone() else { return };
+                let b = self.clone();
+                tauri::async_runtime::spawn(async move {
+                    let why = match fs.stat(&path, true).await {
+                        Ok(Some(e)) if e.dir => return b.cmd(Cmd::Cd { path }, None),
+                        Ok(Some(_)) => return b.cmd(Cmd::Download { paths: vec![path] }, None),
+                        Ok(None) => "the link leads nowhere".into(),
+                        Err(e) => e,
+                    };
+                    b.state.lock().unwrap().error = format!("{path}: {why}");
+                    b.publish();
+                });
+            }
             Cmd::Mkdir { name } => self.run(move |fs, cwd| async move { fs.mkdir(&join(&cwd, &name)).await }, None),
-            Cmd::Rename { from, to } => {
-                self.run(move |fs, cwd| async move { fs.rename(&join(&cwd, &from), &join(&cwd, &to)).await }, None)
+            Cmd::Rename { from, to } => self.run(
+                move |fs, _| async move {
+                    not_a_share(&fs, &from)?;
+                    // Some servers rename over what's there without a word. A change of case alone
+                    // finds the file itself on a Windows share.
+                    let case = matches!(*fs, Fs::Smb(_)) && from.to_lowercase() == to.to_lowercase();
+                    if !case && fs.stat(&to, false).await?.is_some() {
+                        return Err(format!("{} is there already", last(&to)));
+                    }
+                    fs.rename(&from, &to).await
+                },
+                None,
+            ),
+            Cmd::Delete { paths } => self.jobs(Job::Delete, paths),
+            Cmd::Download { paths } => self.jobs(Job::Download, paths),
+            Cmd::Upload { paths, to, clash } => self.jobs(Job::Upload { to, clash }, paths),
+            Cmd::Paste { paths, to, cut, clash, .. } => {
+                let fs = from.as_ref().unwrap_or(self).state.lock().unwrap().fs.clone();
+                // Between two tabs the originals stay: whether both are one and the same machine
+                // can't be told for sure, and then a move could delete its own copy.
+                let cut = cut && from.is_none();
+                if let Some(fs) = fs {
+                    self.jobs(Job::Paste { fs, to, cut, clash }, paths);
+                }
             }
-            Cmd::Delete { name, dir } => {
-                self.run(move |fs, cwd| async move { fs.delete(&join(&cwd, &name), dir).await }, None)
-            }
-            Cmd::Download { name, size } => self.download(name, size),
-            Cmd::Upload { paths } => paths.into_iter().for_each(|p| self.upload(p.into())),
             Cmd::Clear => {
                 self.state.lock().unwrap().transfers.retain(|t| t.lock().unwrap().result.is_none());
                 self.publish();
@@ -553,71 +1274,134 @@ impl Browser {
         }
     }
 
-    fn transfer(&self, upload: bool, label: String, total: u64) -> (Arc<Mutex<Transfer>>, Arc<AtomicU64>) {
-        let done = Arc::new(AtomicU64::new(0));
-        let t = Arc::new(Mutex::new(Transfer { upload, label, done: done.clone(), total, result: None }));
-        self.state.lock().unwrap().transfers.push(t.clone());
+    /// Lists the folder on screen again, unless the panel has left it by the time that's here.
+    async fn refresh(&self, fs: &Fs) {
+        let cwd = self.state.lock().unwrap().cwd.clone();
+        if let Ok(entries) = fs.list(&cwd).await {
+            let mut st = self.state.lock().unwrap();
+            if st.cwd == cwd {
+                st.entries = entries;
+            }
+        }
         self.publish();
-        (t, done)
     }
 
-    fn download(&self, name: String, size: u64) {
-        let Some(fs) = self.state.lock().unwrap().fs.clone() else { return };
-        let remote = join(&self.state.lock().unwrap().cwd, &name);
-        let dir = directories::UserDirs::new()
-            .and_then(|d| d.download_dir().map(|p| p.to_path_buf()).or(Some(d.home_dir().to_path_buf())))
-            .unwrap_or_else(|| PathBuf::from("."));
-        let local = unique(dir.join(local_name(&name)));
-        let (t, done) = self.transfer(false, name, size);
+    /// Adds a row to the panel's transfers, with its `done` and `total`.
+    fn transfer(&self, what: What, label: String, total: u64) -> (Arc<Mutex<Transfer>>, Arc<AtomicU64>, Arc<AtomicU64>) {
+        let (done, total) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(total)));
+        let t = Transfer { what, label, started: false, done: done.clone(), total: total.clone(), result: None };
+        let t = Arc::new(Mutex::new(t));
+        self.state.lock().unwrap().transfers.push(t.clone());
+        (t, done, total)
+    }
+
+    /// Does `job` with each of `paths`, one after another, once the jobs before are done. Each has
+    /// a row of its own; one that fails doesn't stop the next.
+    fn jobs(&self, job: Job, paths: Vec<String>) {
+        let (fs, queue) = {
+            let st = self.state.lock().unwrap();
+            let Some(fs) = st.fs.clone() else { return };
+            (fs, st.queue.clone())
+        };
+        let what = match &job {
+            Job::Download => What::Download,
+            Job::Upload { .. } => What::Upload,
+            Job::Delete => What::Delete,
+            Job::Paste { cut: true, .. } => What::Move,
+            Job::Paste { .. } => What::Copy,
+        };
+        let label = |p: &String| if what == What::Upload { file_name(p) } else { last(p).to_string() };
+        let rows: Vec<_> = paths.iter().map(|p| self.transfer(what, label(p), 0)).collect();
+        self.publish_progress();
         let b = self.clone();
         tauri::async_runtime::spawn(async move {
-            let r = fs.download(&remote, &local, &done, || b.publish_progress()).await;
-            t.lock().unwrap().result = Some(r.map(|()| format!("saved to {}", local.display())));
-            b.publish();
+            let _turn = queue.lock().await;
+            for (path, (t, done, total)) in paths.iter().zip(rows) {
+                t.lock().unwrap().started = true;
+                let tick = || b.publish_progress();
+                tick();
+                let r = job.run(&fs, path, &Meter::new(&done, &total, &tick)).await;
+                // What's gone, or has moved, is seen in the listing: only a failure keeps its row.
+                if r.is_ok() && matches!(what, What::Delete | What::Move) {
+                    b.state.lock().unwrap().transfers.retain(|o| !Arc::ptr_eq(o, &t));
+                }
+                t.lock().unwrap().result = Some(r);
+                tick();
+            }
+            if what != What::Download {
+                b.refresh(&fs).await;
+            }
         });
-    }
-
-    fn upload(&self, local: PathBuf) {
-        let Some(name) = local.file_name().map(|n| n.to_string_lossy().to_string()) else { return };
-        let size = std::fs::metadata(&local).map(|m| m.len()).unwrap_or(0);
-        let (t, done) = self.transfer(true, name.clone(), size);
-        let b = self.clone();
-        self.run(
-            move |fs, cwd| async move {
-                let remote = join(&cwd, &name);
-                let r = fs.upload(&local, &remote, &done, || b.publish_progress()).await;
-                t.lock().unwrap().result = Some(r.map(|()| format!("uploaded to {remote}")));
-                Ok(())
-            },
-            None,
-        );
     }
 }
 
-/// Copy with a live byte counter; `progress` runs at most every 100 ms. Transfers are binary,
+/// What `Browser::jobs` does with each path.
+enum Job {
+    Download,
+    Upload { to: String, clash: Clash },
+    Delete,
+    /// `fs`: where the paths are, the panel's own or another's.
+    Paste { fs: Arc<Fs>, to: String, cut: bool, clash: Clash },
+}
+
+impl Job {
+    /// With one path, on the panel's `fs`: what its row says once it's done.
+    async fn run(&self, fs: &Arc<Fs>, path: &str, m: &Meter<'_>) -> Result<String, String> {
+        match self {
+            Job::Download => {
+                let dir = directories::UserDirs::new()
+                    .and_then(|d| d.download_dir().map(|p| p.to_path_buf()).or(Some(d.home_dir().to_path_buf())))
+                    .unwrap_or_else(|| PathBuf::from("."));
+                let local = Side::Local.place(&dir.to_string_lossy(), last(path))?;
+                let r = copy_tree(&Side::Remote(fs.clone()), &Side::Local, path, &local, false, m).await?;
+                r.verdict(format!("saved to {local}"))
+            }
+            Job::Upload { to, clash } => {
+                let (target, replace) = place_top(fs, to, &file_name(path), *clash).await?;
+                let r = copy_tree(&Side::Local, &Side::Remote(fs.clone()), path, &target, replace, m).await?;
+                r.verdict(format!("uploaded to {target}"))
+            }
+            Job::Delete => delete_tree(fs, path, m).await.map(|()| "deleted".into()),
+            Job::Paste { fs: from, to, cut, clash } => paste(from, fs, path, to, *cut, *clash, m).await,
+        }
+    }
+}
+
+/// Copy with a live byte counter: how many bytes it was. Transfers are binary,
 /// byte for byte, both ways: SFTP 3 has no text mode, and nothing here touches line endings
 /// (ssh.rs tests send every byte value through and back).
-async fn copy(
-    mut r: impl AsyncRead + Unpin,
-    mut w: impl AsyncWrite + Unpin,
-    done: &AtomicU64,
-    progress: impl Fn(),
-) -> std::io::Result<()> {
+async fn copy(mut r: impl AsyncRead + Unpin, mut w: impl AsyncWrite + Unpin, m: &Meter<'_>) -> std::io::Result<u64> {
     let mut buf = vec![0u8; 256 * 1024];
-    let mut last = Instant::now();
+    let mut all = 0;
     loop {
         let n = r.read(&mut buf).await?;
         if n == 0 {
             break;
         }
         w.write_all(&buf[..n]).await?;
-        done.fetch_add(n as u64, Relaxed);
-        if last.elapsed() > Duration::from_millis(100) {
-            last = Instant::now();
-            progress();
-        }
+        all += n as u64;
+        m.add(n as u64);
     }
-    w.shutdown().await
+    w.shutdown().await?;
+    Ok(all)
+}
+
+/// A server path's last part.
+fn last(path: &str) -> &str {
+    path.trim_end_matches('/').rsplit('/').next().unwrap_or_default()
+}
+
+/// The folder a server path is in.
+fn parent(path: &str) -> &str {
+    match path.trim_end_matches('/').rsplit_once('/') {
+        Some((dir, _)) if !dir.is_empty() => dir,
+        _ => "/",
+    }
+}
+
+/// The last part of a path on this computer.
+fn file_name(path: &str) -> String {
+    Path::new(path).file_name().map_or_else(|| path.into(), |n| n.to_string_lossy().into_owned())
 }
 
 fn join(dir: &str, name: &str) -> String {
@@ -647,9 +1431,16 @@ fn unique(p: PathBuf) -> PathBuf {
     if !p.exists() {
         return p;
     }
-    let stem = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-    let ext = p.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
-    (1..).map(|i| p.with_file_name(format!("{stem} ({i}){ext}"))).find(|c| !c.exists()).unwrap()
+    let (name, dir) = (file_name(&p.to_string_lossy()), p.is_dir());
+    (1..).map(|i| p.with_file_name(numbered(&name, i, dir))).find(|c| !c.exists()).unwrap()
+}
+
+/// `a.txt` → `a (1).txt`. A folder's dot starts no extension: `v1.2` → `v1.2 (1)`.
+fn numbered(name: &str, i: u32, dir: bool) -> String {
+    match name.rsplit_once('.').filter(|(stem, _)| !stem.is_empty() && !dir) {
+        Some((stem, ext)) => format!("{stem} ({i}).{ext}"),
+        None => format!("{name} ({i})"),
+    }
 }
 
 /// Unix seconds → `YYYY-MM-DD HH:MM` (UTC).
@@ -708,6 +1499,227 @@ mod tests {
         assert_eq!(in_share("/").unwrap_err(), "Open a share first.");
     }
 
+    /// `/src` holds files, folders, links (to a file, to a folder elsewhere, round to itself) and
+    /// what `/else` has must outlive everything done to `/src`.
+    async fn tree() -> Arc<Fs> {
+        let mut m = crate::ssh::tests::MemFs::default();
+        for d in ["/src", "/src/sub", "/src/sub/deep", "/else", "/to", "/to/src", "/mnt"] {
+            m.dirs.insert(d.into());
+        }
+        for (f, data) in [("/src/a.txt", "a"), ("/src/sub/b", "bb"), ("/src/sub/deep/c", "ccc"), ("/else/keep", "keep"), ("/to/src/a.txt", "old!"), ("/to/src/mine", "m"), ("/lie", "lie")] {
+            m.files.insert(f.into(), data.into());
+        }
+        for (l, to) in [("/src/out", "/else"), ("/src/loop", "/src"), ("/src/file", "/else/keep")] {
+            m.links.insert(l.into(), to.into());
+        }
+        Arc::new(Fs::Sftp(Arc::new(crate::ssh::tests::mem_sftp(m).await), None))
+    }
+
+    /// Every file under `path` (links not gone into), with what's in it.
+    async fn held(fs: &Arc<Fs>, path: &str) -> Vec<(String, String)> {
+        let Some(root) = fs.stat(path, false).await.unwrap() else { return vec![] };
+        let mut all = vec![];
+        for n in walk(&Side::Remote(fs.clone()), path, root, false).await.unwrap().nodes {
+            let Fs::Sftp(s, _) = &**fs else { unreachable!() };
+            let what = if n.e.link { "->".into() } else if n.e.dir { "/".into() } else { String::from_utf8(s.read(&n.path).await.unwrap()).unwrap() };
+            all.push((n.path[path.len()..].to_string(), what));
+        }
+        all.sort();
+        all
+    }
+
+    fn pairs(all: &[(&str, &str)]) -> Vec<(String, String)> {
+        all.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect()
+    }
+
+    /// What `tree`'s /src becomes when it's copied: the link to a file is that file, the links to
+    /// folders are left out.
+    const COPIED: [(&str, &str); 7] = [("", "/"), ("/a.txt", "a"), ("/file", "keep"), ("/sub", "/"), ("/sub/b", "bb"), ("/sub/deep", "/"), ("/sub/deep/c", "ccc")];
+
+    #[tokio::test]
+    async fn a_folder_downloads_whole_and_uploads_again() {
+        let fs = tree().await;
+        let (done, total) = Default::default();
+        let m = Meter::new(&done, &total, &|| {});
+        let dir = crate::config::dir().join("files-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let at = dir.to_string_lossy();
+        let local = Side::Local.place(&at, "src").unwrap();
+        let (here, there) = (Side::Local, Side::Remote(fs.clone()));
+        let r = copy_tree(&there, &here, "/src", &local, false, &m).await.unwrap();
+        assert!(r.verdict("saved".into()).unwrap().starts_with("saved; 2 left out"));
+        assert_eq!((done.load(Relaxed), total.load(Relaxed)), (10, 10));
+        assert_eq!(std::fs::read(dir.join("src/sub/deep/c")).unwrap(), b"ccc");
+        assert!(!dir.join("src/out").exists() && !dir.join("src/loop").exists());
+        // Again: beside the first, not over it.
+        assert!(Side::Local.place(&at, "src").unwrap().ends_with("src (1)"));
+        // And back up, under a free name and then into a folder that's there.
+        let (target, replace) = place_top(&fs, "/to", "src", Clash::Keep).await.unwrap();
+        assert_eq!((target.as_str(), replace), ("/to/src (1)", false));
+        copy_tree(&here, &there, &local, &target, replace, &m).await.unwrap().verdict(String::new()).unwrap();
+        assert_eq!(held(&fs, "/to/src (1)").await, pairs(&COPIED));
+        copy_tree(&here, &there, &local, "/to/src", true, &m).await.unwrap().verdict(String::new()).unwrap();
+        assert_eq!(held(&fs, "/to/src/a.txt").await, pairs(&[("", "a")]));
+        assert_eq!(held(&fs, "/to/src/mine").await, pairs(&[("", "m")]), "a merge leaves the rest alone");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A server that lists `..\..\x`, `C:\x` or `../x` still writes only inside the new folder,
+    /// and one thing that can't be read doesn't stop the rest.
+    #[tokio::test]
+    async fn hostile_names_stay_inside_at_every_level() {
+        let mut m = crate::ssh::tests::MemFs::default();
+        m.dirs.extend(["/src".into(), "/src/sub".into()]);
+        m.files.extend([("/lie".into(), vec![1]), ("/up".into(), vec![2]), ("/src/sub/good".into(), vec![3])]);
+        let lies = ["../up", r"..\..\evil.bat", r"C:\evil.dll", "/up", "..", "nul"];
+        m.lies = lies.iter().flat_map(|n| [("/src".to_string(), n.to_string()), ("/src/sub".to_string(), n.to_string())]).collect();
+        let fs = Arc::new(Fs::Sftp(Arc::new(crate::ssh::tests::mem_sftp(m).await), None));
+        let (done, total) = Default::default();
+        let quiet = Meter::new(&done, &total, &|| {});
+        let dir = crate::config::dir().join("hostile-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("in")).unwrap();
+        let local = dir.join("in/src").to_string_lossy().into_owned();
+        let r = copy_tree(&Side::Remote(fs.clone()), &Side::Local, "/src", &local, false, &quiet).await.unwrap();
+        // The made-up names can't be opened: said, three by name and the rest counted.
+        let said = r.verdict(String::new()).unwrap_err();
+        assert!(said.ends_with("and 3 more"), "{said}");
+        assert_eq!(std::fs::read(dir.join("in/src/sub/good")).unwrap(), [3]);
+        let names = |p: PathBuf| std::fs::read_dir(p).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect::<Vec<_>>();
+        assert_eq!(names(dir.clone()), ["in"]);
+        assert_eq!(names(dir.join("in")), ["src"]);
+        // Deleting the folder never reaches the paths outside it either.
+        let _ = delete_tree(&fs, "/src", &quiet).await;
+        assert!(fs.stat("/up", false).await.unwrap().is_some() && fs.stat("/lie", false).await.unwrap().is_some());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_delete_takes_links_not_what_they_lead_to() {
+        let fs = tree().await;
+        let (done, total) = Default::default();
+        delete_tree(&fs, "/src", &Meter::new(&done, &total, &|| {})).await.unwrap();
+        assert!(fs.stat("/src", false).await.unwrap().is_none());
+        assert_eq!(held(&fs, "/else").await, pairs(&[("", "/"), ("/keep", "keep")]));
+        assert_eq!((done.load(Relaxed), total.load(Relaxed)), (9, 9));
+    }
+
+    #[tokio::test]
+    async fn copies_and_moves_on_the_server() {
+        let fs = tree().await;
+        let (done, total) = Default::default();
+        let m = Meter::new(&done, &total, &|| {});
+        let go = async |path: &str, to: &str, cut, clash| paste(&fs, &fs, path, to, cut, clash, &m).await;
+        // Into itself, by its own path or through a link, or where it is: no.
+        assert!(go("/src", "/src/sub", false, Clash::Keep).await.unwrap_err().contains("itself"));
+        assert!(go("/src", "/src/loop/sub", true, Clash::Keep).await.unwrap_err().contains("itself"));
+        assert!(go("/src/a.txt", "/src/loop", true, Clash::Replace).await.unwrap_err().contains("already"));
+        // Copied where it is, it gets a name of its own, even told to replace.
+        assert_eq!(go("/src/a.txt", "/src/loop", false, Clash::Replace).await.unwrap(), "copied to /src/loop/a (1).txt");
+        fs.delete("/src/a (1).txt", false, false).await.unwrap();
+        // Copied beside another of its name, then moved in, taking that one's place.
+        assert!(go("/src", "/to", false, Clash::Keep).await.unwrap().starts_with("copied to /to/src (1)"));
+        assert_eq!(held(&fs, "/to/src (1)").await, pairs(&COPIED));
+        go("/src/a.txt", "/to/src", true, Clash::Replace).await.unwrap();
+        assert_eq!(held(&fs, "/to/src/a.txt").await, pairs(&[("", "a")]));
+        assert!(fs.stat("/src/a.txt", false).await.unwrap().is_none());
+        // A folder moved onto a folder goes in with what's there, and is gone.
+        go("/to/src (1)", "/else", true, Clash::Keep).await.unwrap();
+        fs.rename("/else/src (1)", "/else/src").await.unwrap();
+        go("/else/src", "/to", true, Clash::Replace).await.unwrap();
+        assert!(fs.stat("/else/src", false).await.unwrap().is_none());
+        assert_eq!(held(&fs, "/to/src").await.len(), COPIED.len() + 1);
+        // Across file systems it copies, and deletes the original only with all of it there.
+        go("/to/src", "/mnt", true, Clash::Keep).await.unwrap();
+        go("/else/keep", "/mnt/src", false, Clash::Keep).await.unwrap();
+        fs.rename("/mnt/src/keep", "/mnt/src/b").await.unwrap();
+        go("/src/sub/b", "/mnt/src", true, Clash::Replace).await.unwrap();
+        assert_eq!(held(&fs, "/mnt/src/b").await, pairs(&[("", "bb")]), "over a file there too");
+        assert!(fs.stat("/src/sub/b", false).await.unwrap().is_none());
+        delete_tree(&fs, "/mnt/src/b", &m).await.unwrap();
+        assert!(fs.stat("/to/src", false).await.unwrap().is_none());
+        assert_eq!(held(&fs, "/mnt/src").await.len(), COPIED.len() + 1);
+        let before = held(&fs, "/src").await;
+        assert!(go("/src", "/mnt/src/sub", true, Clash::Keep).await.unwrap_err().contains("links to folders"));
+        assert_eq!(held(&fs, "/src").await, before, "what can't all be moved stays");
+        assert!(fs.stat("/mnt/src/sub/src", false).await.unwrap().is_none(), "and leaves no half of it there");
+        assert_eq!(held(&fs, "/else").await, pairs(&[("", "/"), ("/keep", "keep")]));
+    }
+
+    /// The recursive jobs on SMB, against a Samba behind an SSH server (so any port will do), with
+    /// two shares `files` and `other` the same login writes to:
+    /// `XT_SMB_VIA=<user>:<password>@<host>:<port> cargo test smb_folders_live -- --ignored --nocapture`
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn smb_folders_live() {
+        let home = crate::ssh::tests::test_home();
+        let via = std::env::var("XT_SMB_VIA").expect("set XT_SMB_VIA");
+        let (login, at) = via.rsplit_once('@').unwrap();
+        let ((user, password), (host, port)) = (login.split_once(':').unwrap(), at.rsplit_once(':').unwrap());
+        let (prompter, rx) = Prompter::new();
+        let typed = password.to_string();
+        std::thread::spawn(move || {
+            for req in rx {
+                let _ = req.reply.send(match req.title.as_str() {
+                    "Unknown host key" => Some((String::new(), false)),
+                    "Password" => Some((typed.clone(), false)),
+                    _ => None,
+                });
+            }
+        });
+        let gw = Endpoint { host: host.into(), port: port.parse().unwrap(), user: user.into(), ..Default::default() };
+        let fs = Arc::new(Fs::Smb(Box::new(Smb::connect("127.0.0.1", user, password, Some((gw, prompter))).await.unwrap())));
+        let (done, total) = Default::default();
+        let m = Meter::new(&done, &total, &|| {});
+        let go = async |path: &str, to: &str, cut, clash| paste(&fs, &fs, path, to, cut, clash, &m).await;
+        let names = async |path: &str| fs.list(path).await.unwrap().into_iter().map(|e| e.name).collect::<Vec<_>>();
+        let dir = home.join("smb-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("xt/Sub/deep")).unwrap();
+        let data: Vec<u8> = (0..5u32 << 20).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect();
+        std::fs::write(dir.join("xt/Sub/deep/big.bin"), &data).unwrap();
+        std::fs::write(dir.join("xt/a.txt"), "a").unwrap();
+        for old in ["/files/xt", "/files/xt (1)", "/other/xt"] {
+            if fs.stat(old, false).await.unwrap().is_some() {
+                delete_tree(&fs, old, &m).await.unwrap();
+            }
+        }
+        let (here, there) = (Side::Local, Side::Remote(fs.clone()));
+        copy_tree(&here, &there, &dir.join("xt").to_string_lossy(), "/files/xt", false, &m).await.unwrap().verdict(String::new()).unwrap();
+        // Beside itself (within the server), into itself whatever the case, and to the other share.
+        assert_eq!(go("/files/xt", "/files", false, Clash::Keep).await.unwrap(), "copied to /files/xt (1)");
+        assert!(go("/files/xt", "/Files/XT/sub", true, Clash::Keep).await.unwrap_err().contains("itself"));
+        go("/files/xt (1)", "/other", true, Clash::Keep).await.unwrap();
+        assert!(!names("/files").await.contains(&"xt (1)".to_string()));
+        fs.rename("/other/xt (1)", "/other/xt").await.unwrap();
+        // Merged into one of its name: a file over a file, a folder into a folder.
+        go("/files/xt/a.txt", "/other/xt", true, Clash::Replace).await.unwrap();
+        assert_eq!(names("/files/xt").await, ["Sub"]);
+        go("/files/xt", "/other", true, Clash::Replace).await.unwrap();
+        assert!(!names("/files").await.contains(&"xt".to_string()));
+        let back = copy_tree(&there, &here, "/other/xt", &dir.join("back").to_string_lossy(), false, &m).await.unwrap();
+        back.verdict(String::new()).unwrap();
+        assert!(std::fs::read(dir.join("back/Sub/deep/big.bin")).unwrap() == data, "what came back differs");
+        // A whole share never goes; a folder goes with all in it.
+        assert!(delete_tree(&fs, "/other", &m).await.unwrap_err().contains("whole share"));
+        delete_tree(&fs, "/other/xt", &m).await.unwrap();
+        assert!(!names("/other").await.contains(&"xt".to_string()));
+        // Links, where the server has some: `latest` and `projects/web/current` lead to `releases`,
+        // `projects/web/loop` to `projects`. Neither a delete nor a copy goes through them. (Samba
+        // before 4.23 deletes what a link to a file leads to, `readme` here, and won't say which
+        // files are links: nothing here can tell.)
+        if fs.stat("/files/latest", false).await.unwrap().is_some() {
+            let r = copy_tree(&there, &here, "/files/projects", &dir.join("p").to_string_lossy(), false, &m).await.unwrap();
+            println!("copied: {:?}", r.verdict(String::new()));
+            assert!(!dir.join("p/web/current").exists() && !dir.join("p/web/loop").exists());
+            println!("delete the link alone: {:?}", delete_tree(&fs, "/files/latest", &m).await);
+            println!("delete the folder: {:?}", delete_tree(&fs, "/files/projects", &m).await);
+            assert_eq!(names("/files/releases").await, ["keep.txt", "notes.txt"]);
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
     /// Against a real Windows host, with the login of its saved RDP session (user from the
     /// session, its saved password, never printed). Writes, reads back, renames and
     /// deletes one file in C:\Windows\Temp:
@@ -740,6 +1752,8 @@ mod tests {
         let root = fs.list("/C$").await.unwrap();
         println!("C$: {} entries, e.g. {:?}", root.len(), root.iter().take(8).map(|e| &e.name).collect::<Vec<_>>());
 
+        let (done, total) = Default::default();
+        let quiet = Meter::new(&done, &total, &|| {});
         let data: Vec<u8> = (0..8u32 << 20).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect();
         let dir = std::env::temp_dir();
         let (src, back) = (dir.join("xtermium-smb-up.bin"), dir.join("xtermium-smb-down.bin"));
@@ -747,17 +1761,17 @@ mod tests {
         let name = format!("xtermium-smb-test-{}.bin", std::process::id());
         let remote = format!("/C$/Windows/Temp/{name}");
         let t = Instant::now();
-        fs.upload(&src, &remote, &AtomicU64::new(0), || {}).await.unwrap();
+        fs.upload(&src, &remote, &quiet).await.unwrap();
         let up = t.elapsed();
         let listed = fs.list("/C$/Windows/Temp").await.unwrap();
         assert!(listed.iter().any(|e| e.name == name && e.size == data.len() as u64), "uploaded file not listed");
         let t = Instant::now();
-        fs.download(&remote, &back, &AtomicU64::new(0), || {}).await.unwrap();
+        fs.download(&remote, &back, &quiet).await.unwrap();
         let down = t.elapsed();
         assert!(std::fs::read(&back).unwrap() == data, "downloaded bytes differ");
         let renamed = format!("{remote}.renamed");
         fs.rename(&remote, &renamed).await.unwrap();
-        fs.delete(&renamed, false).await.unwrap();
+        fs.delete(&renamed, false, false).await.unwrap();
         assert!(!fs.list("/C$/Windows/Temp").await.unwrap().iter().any(|e| e.name.starts_with(&name)), "not deleted");
         let _ = (std::fs::remove_file(src), std::fs::remove_file(back));
         let mbs = |d: Duration| 8.0 / d.as_secs_f64();
