@@ -61,8 +61,11 @@ fn ok(code: i32, doing: &str) -> Result<(), String> {
     if code == 0 { Ok(()) } else { Err(format!("Core Audio: {doing} failed ({code}).")) }
 }
 
-fn key(name: &CStr) -> Retained<NSString> {
-    NSString::from_str(name.to_str().unwrap_or_default())
+/// What Core Audio is to make: its names for things, and what each is.
+fn described(all: &[(&CStr, &AnyObject)]) -> Retained<NSDictionary<NSString, AnyObject>> {
+    let names: Vec<_> = all.iter().map(|(name, _)| NSString::from_str(name.to_str().unwrap_or_default())).collect();
+    let values: Vec<_> = all.iter().map(|(_, value)| *value).collect();
+    NSDictionary::from_slices(&names.iter().map(|n| &**n).collect::<Vec<_>>(), &values)
 }
 
 impl Capture {
@@ -94,20 +97,22 @@ impl Capture {
                 return Err("Core Audio: the tap has no sample rate.".into());
             }
 
-            // The device it's read through, private to xtermium, and the tap in it.
-            let names = [kAudioAggregateDeviceNameKey, kAudioAggregateDeviceUIDKey, kAudioAggregateDeviceIsPrivateKey, kAudioAggregateDeviceIsStackedKey].map(key);
-            let (name, uid, yes, no) = (NSString::from_str("xtermium background"), NSUUID::new().UUIDString(), NSNumber::new_bool(true), NSNumber::new_bool(false));
-            let values: [&AnyObject; 4] = [&name, &uid, &yes, &no];
-            let made = NSDictionary::<NSString, AnyObject>::from_slices(&names.each_ref().map(|n| &**n), &values);
-            // An NSDictionary is a CFDictionary, and the same goes for arrays.
+            // The device it's read through, private to xtermium. The tap is in it from the start: put in
+            // afterwards, it isn't there yet when the device is started, and macOS refuses.
+            let uid = NonNull::new(property::<*mut CFString>(c.tap, kAudioTapPropertyUID, null_mut())?).ok_or("Core Audio: the tap has no name.")?;
+            let uid = NSString::from_str(&CFRetained::from_raw(uid).to_string());
+            let yes = NSNumber::new_bool(true);
+            let taps = NSArray::from_retained_slice(&[described(&[(kAudioSubTapUIDKey, &uid), (kAudioSubTapDriftCompensationKey, &yes)])]);
+            let made = described(&[
+                (kAudioAggregateDeviceNameKey, &NSString::from_str("xtermium background")),
+                (kAudioAggregateDeviceUIDKey, &NSUUID::new().UUIDString()),
+                (kAudioAggregateDeviceIsPrivateKey, &yes),
+                (kAudioAggregateDeviceIsStackedKey, &NSNumber::new_bool(false)),
+                (kAudioAggregateDeviceTapListKey, &taps),
+            ]);
+            // An NSDictionary is a CFDictionary.
             let made = &*(Retained::as_ptr(&made) as *const CFDictionary);
             ok(AudioHardwareCreateAggregateDevice(made, NonNull::from(&mut c.device)), "making a device")?;
-            let uid = NonNull::new(property::<*mut CFString>(c.tap, kAudioTapPropertyUID, null_mut())?).ok_or("Core Audio: the tap has no name.")?;
-            let uid = CFRetained::from_raw(uid).to_string();
-            let taps = NSArray::from_retained_slice(&[NSString::from_str(&uid)]);
-            let mut list = Retained::as_ptr(&taps);
-            let mut address = AudioObjectPropertyAddress { mSelector: kAudioAggregateDevicePropertyTapList, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain };
-            ok(AudioObjectSetPropertyData(c.device, NonNull::from(&mut address), 0, null(), size_of_val(&list) as u32, NonNull::from(&mut list).cast()), "putting the tap in it")?;
 
             let to = &raw const *c.brought as *mut c_void;
             ok(AudioDeviceCreateIOProcID(c.device, Some(bring), to, NonNull::from(&mut c.proc)), "listening")?;
