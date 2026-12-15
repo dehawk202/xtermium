@@ -1,6 +1,10 @@
 // The shaders xtermium brings with it (Settings › Appearance, Background). Each is a file in
 // assets/shaders, written for xtermium: in black and white, light enough to be drawn sharp
 // (shader.ts), and readable under text in both themes. A new one is a file there and a line here.
+import aura from "../../assets/shaders/aura.glsl?raw";
+import frames from "../../assets/shaders/golden-frames.glsl?raw";
+import spiral from "../../assets/shaders/golden-spiral.glsl?raw";
+import star from "../../assets/shaders/golden-star.glsl?raw";
 import goo from "../../assets/shaders/goo.glsl?raw";
 import swarm from "../../assets/shaders/swarm.glsl?raw";
 import universe from "../../assets/shaders/universe.glsl?raw";
@@ -11,8 +15,12 @@ import { N_ } from "./i18n.svelte";
 /** Each one's name and source, in the order they're offered: ones that look alike stay apart. */
 export const SHADERS: [string, string][] = [
   [N_("Universe"), universe],
+  [N_("Golden spiral"), spiral],
   [N_("Swarm"), swarm],
+  [N_("Golden star"), star],
+  [N_("Golden frames"), frames],
   [N_("Goo"), goo],
+  [N_("Aura"), aura],
   [N_("Wind"), wind],
 ];
 
