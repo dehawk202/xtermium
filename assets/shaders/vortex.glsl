@@ -17,8 +17,11 @@
 #define AROUND mix(34.0, 13.0, SMALL)
 #define LENS 1.15
 
+// How much of the speeds given here it goes at: slow enough to work in front of.
+#define PACE 0.45
+
 void mainImage(out vec4 color, in vec2 at) {
-  float t = iTime + 25.0, px = 1.0 / iResolution.y, light = 0.0;
+  float t = iTime * PACE + 25.0, px = 1.0 / iResolution.y, light = 0.0;
   vec2 s = (at - 0.5 * iResolution.xy) * px;
   // The eye circles the ring and nods, so it's seen now from above, now from the side.
   float tilt = 0.72 + 0.34 * sin(t * 0.083), turn_ = t * 0.05;

@@ -10,8 +10,11 @@
 #define SMALL 0.0
 #endif
 
+// How much of the speeds given here it goes at: slow enough to work in front of.
+#define PACE 0.35
+
 void mainImage(out vec4 color, in vec2 at) {
-  float t = iTime + 40.0;
+  float t = iTime * PACE + 40.0;
   vec2 p = (at - 0.5 * iResolution.xy) / iResolution.y - 0.07 * vec2(sin(t * 0.11), cos(t * 0.08));
   p *= mix(1.0, 0.85, SMALL);
   float r = length(p) + 1e-4, deep = log(r);

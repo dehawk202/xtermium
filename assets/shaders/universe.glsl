@@ -81,11 +81,14 @@ float sheet(vec2 p, float cells, float seed, float px, float t) {
   return level * (0.70 * core + 0.55 * glow) * (0.9 + 0.1 * sin(t * (0.4 + r.x) + r.y * 40.0));
 }
 
+// How much of the speeds given here it goes at: slow enough to work in front of.
+#define PACE 0.40
+
 void mainImage(out vec4 color, in vec2 at) {
-  float px = 1.0 / iResolution.y, t = iTime;
+  float px = 1.0 / iResolution.y, t = iTime * PACE;
   vec2 p = (at - 0.5 * iResolution.xy) * px;
 
-  // The camera rolls as it flies, a turn in about two minutes, now faster and now slower, and
+  // The camera rolls as it flies, a turn in about five minutes, now faster and now slower, and
   // where it's heading wanders.
   vec2 ahead = vec2(0.34 * sin(t * 0.071), 0.20 * sin(t * 0.097 + 1.0));
   vec2 q = turn(t * ROLL + 0.45 * sin(t * 0.083)) * (p - ahead);

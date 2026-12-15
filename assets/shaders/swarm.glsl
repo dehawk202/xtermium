@@ -81,8 +81,11 @@ vec3 flock(vec3 p, float t) {
   return vec3(sum.xy / all + 0.17 * gust.xy + 0.10 * puff.yx, sum.z * (0.85 + 0.30 * puff.z));
 }
 
+// How much of the speeds given here it goes at: slow enough to work in front of.
+#define PACE 0.20
+
 void mainImage(out vec4 color, in vec2 at) {
-  float t = iTime + 60.0, px = 1.0 / iResolution.y;
+  float t = iTime * PACE + 60.0, px = 1.0 / iResolution.y;
   // Every pixel of a big one asks for its middle.
   float big = max(1.0, floor(iResolution.y / ROWS + 0.5));
   vec2 p = ((floor(at / big) + 0.5) * big - 0.5 * iResolution.xy) * px;

@@ -7,7 +7,7 @@ import rings from "../../assets/shaders/golden-rings.glsl?raw";
 import spiral from "../../assets/shaders/golden-spiral.glsl?raw";
 import triangle from "../../assets/shaders/golden-triangle.glsl?raw";
 import goo from "../../assets/shaders/goo.glsl?raw";
-import sunflower from "../../assets/shaders/sunflower.glsl?raw";
+import honeycomb from "../../assets/shaders/honeycomb.glsl?raw";
 import swarm from "../../assets/shaders/swarm.glsl?raw";
 import universe from "../../assets/shaders/universe.glsl?raw";
 import vortex from "../../assets/shaders/vortex.glsl?raw";
@@ -27,7 +27,7 @@ export const SHADERS: [string, string][] = [
   [N_("Aura"), aura],
   [N_("Wind"), wind],
   [N_("Golden rings"), rings],
-  [N_("Sunflower"), sunflower],
+  [N_("Honeycomb"), honeycomb],
   [N_("Golden spiral"), spiral],
 ];
 

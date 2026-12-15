@@ -16,7 +16,7 @@
 
 precision highp int;
 #define PHI 1.61803399
-#define SPEED 0.16   // squares a second
+#define SPEED 0.09   // squares a second
 
 void mainImage(out vec4 color, in vec2 at) {
   float px = 1.0 / iResolution.y, go = iTime * SPEED, on = fract(go), light = 0.0;

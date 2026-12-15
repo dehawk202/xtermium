@@ -17,12 +17,12 @@
 #endif
 
 #define THIRD 2.09439510
-#define SPEED 0.10   // triangles a second
+#define SPEED 0.05   // triangles a second
 
 void mainImage(out vec4 color, in vec2 at) {
   float px = 1.0 / iResolution.y, go = iTime * SPEED, on = fract(go), light = 0.0;
-  float flip = mod(floor(go), 2.0) > 0.5 ? -1.0 : 1.0, spin = iTime * 0.02, c = cos(spin), s = sin(spin);
-  vec2 p = (at - 0.5 * iResolution.xy) * px - 0.04 * vec2(sin(iTime * 0.07), cos(iTime * 0.09));
+  float flip = mod(floor(go), 2.0) > 0.5 ? -1.0 : 1.0, spin = iTime * 0.01, c = cos(spin), s = sin(spin);
+  vec2 p = (at - 0.5 * iResolution.xy) * px - 0.04 * vec2(sin(iTime * 0.04), cos(iTime * 0.05));
   p = flip * vec2(c * p.x - s * p.y, s * p.x + c * p.y);
 
   // Half of a line's width: a hair, and no thinner on a larger screen. A preview is drawn small.

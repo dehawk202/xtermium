@@ -66,8 +66,11 @@ vec2 crowded(vec2 p, vec2 q, float z, float t) {
   return vec2(stream * stream * stream * (0.30 + 0.60 * crest), crest);
 }
 
+// How much of the speeds given here it goes at: slow enough to work in front of.
+#define PACE 0.30
+
 void mainImage(out vec4 color, in vec2 at) {
-  float t = iTime + 60.0, px = 1.0 / iResolution.y;
+  float t = iTime * PACE + 60.0, px = 1.0 / iResolution.y;
   // Every pixel of a big one asks for its middle.
   float big = max(1.0, floor(iResolution.y / ROWS + 0.5));
   vec2 p = ((floor(at / big) + 0.5) * big - 0.5 * iResolution.xy) * px;

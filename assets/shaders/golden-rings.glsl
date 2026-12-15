@@ -13,10 +13,13 @@
 
 #define LN_PHI 0.48121183
 #define LEAN 0.23606798   // how far off the middle a ring is: its radius over PHI three times
-#define SPEED 0.11        // how often a second they grow PHI times larger
+#define SPEED 0.14        // how often a second they grow PHI times larger
+
+// How much of the speeds given here it goes at: slow enough to work in front of.
+#define PACE 0.50
 
 void mainImage(out vec4 color, in vec2 at) {
-  float t = iTime + 20.0, px = 1.0 / iResolution.y, light = 0.0;
+  float t = iTime * PACE + 20.0, px = 1.0 / iResolution.y, light = 0.0;
   vec2 p = (at - 0.5 * iResolution.xy) * px - 0.04 * vec2(sin(t * 0.07), cos(t * 0.09));
 
   // Half of a line's width: a hair, and no thinner on a larger screen. A preview is drawn small,

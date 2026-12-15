@@ -112,8 +112,11 @@ vec2 shine(vec3 s, vec3 v, float z, vec3 o, float t) {
   return vec2((0.042 + wet + 0.30 * side * side * side) * exp(-1.9 * far * far) * smoothstep(1.0, 0.7, far), length(g));
 }
 
+// How much of the speeds given here it goes at: slow enough to work in front of.
+#define PACE 0.50
+
 void mainImage(out vec4 color, in vec2 at) {
-  float px = 1.0 / iResolution.y, t = iTime;
+  float px = 1.0 / iResolution.y, t = iTime * PACE;
   vec2 p = (at - 0.5 * iResolution.xy) * px;
 
   // The camera looks about and leans over a little as it goes.
