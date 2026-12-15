@@ -1,6 +1,7 @@
 // The shaders xtermium brings with it (Settings › Appearance, Background). Each is a file in
-// assets/shaders, written for xtermium: in black and white, light enough to be drawn sharp
-// (shader.ts), and readable under text in both themes. A new one is a file there and a line here.
+// assets/shaders, written for xtermium or fitted to it: light enough to be drawn sharp (shader.ts),
+// and readable under text in both themes. Most are black and white; Liquid metal and Star nest, which
+// are others' work, keep their colours. A new one is a file there and a line here.
 import aura from "../../assets/shaders/aura.glsl?raw";
 import contours from "../../assets/shaders/contours.glsl?raw";
 import rings from "../../assets/shaders/golden-rings.glsl?raw";
@@ -8,6 +9,8 @@ import spiral from "../../assets/shaders/golden-spiral.glsl?raw";
 import triangle from "../../assets/shaders/golden-triangle.glsl?raw";
 import goo from "../../assets/shaders/goo.glsl?raw";
 import honeycomb from "../../assets/shaders/honeycomb.glsl?raw";
+import metal from "../../assets/shaders/liquid-metal.glsl?raw";
+import nest from "../../assets/shaders/star-nest.glsl?raw";
 import swarm from "../../assets/shaders/swarm.glsl?raw";
 import universe from "../../assets/shaders/universe.glsl?raw";
 import vortex from "../../assets/shaders/vortex.glsl?raw";
@@ -28,7 +31,9 @@ export const SHADERS: [string, string][] = [
   [N_("Wind"), wind],
   [N_("Golden rings"), rings],
   [N_("Honeycomb"), honeycomb],
+  [N_("Star nest"), nest],
   [N_("Golden spiral"), spiral],
+  [N_("Liquid metal"), metal],
 ];
 
 /** Their names. */
