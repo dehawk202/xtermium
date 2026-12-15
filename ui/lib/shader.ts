@@ -138,6 +138,10 @@ let late = 0;
 let fine = 0;
 let wait = 10;
 const start = performance.now();
+/** The seconds after which a shader's time starts over. Its numbers have seven digits or so: after a
+ *  day too few of them are left for what's between two pixels, and smooth shapes tear into stripes.
+ *  ponytail: the picture jumps once when it does. */
+const AGE = 7200;
 const lessMotion = matchMedia("(prefers-reduced-motion: reduce)");
 
 /** How big a shader is drawn for the views in `list`: the biggest one's size, times `k`. */
@@ -208,7 +212,7 @@ function tick(now: number) {
   for (const { list, k, w, h } of all) {
     const p = compiled(list[0].src);
     if (!p || typeof p === "string") continue;
-    const t = list[0].preview && lessMotion.matches ? 100 : (now - start) / 1000;
+    const t = list[0].preview && lessMotion.matches ? 100 : ((now - start) / 1000) % AGE;
     g.viewport(0, 0, w, h);
     g.useProgram(p.prog);
     const u = p.at;
