@@ -92,15 +92,46 @@ pub struct Layout {
     pub arrangement: String,
     #[serde(default, rename = "pane", deserialize_with = "readable")]
     pub panes: Vec<Session>,
-    /// The pane each of `panes` was in; empty (older layouts): one after another.
+    /// The pane each of `panes` was in, `OFF_SCREEN` for a tab of a group that was in none; empty
+    /// (older layouts): one after another.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub at: Vec<u32>,
     /// The name each of `panes`' tabs was given in the tab strip; "" for none.
     #[serde(default, rename = "label", skip_serializing_if = "Vec::is_empty")]
     pub labels: Vec<String>,
+    /// The colour each of `panes`' tabs was given, "" for none, and the points added to its font size.
+    #[serde(default, rename = "color", skip_serializing_if = "Vec::is_empty")]
+    pub colors: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub zoom: Vec<i32>,
+    /// The tab groups (by id), and the one each of `panes` was in, "" for none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<TabGroup>,
+    #[serde(default, rename = "in", skip_serializing_if = "Vec::is_empty")]
+    pub grouped: Vec<String>,
     /// The panes' sizes as they were dragged; None: even.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sizes: Option<Sizes>,
+}
+
+impl Layout {
+    /// `at` of a tab in no pane (ui/App.svelte `OFF_SCREEN`).
+    pub const OFF_SCREEN: u32 = 255;
+}
+
+/// A group of tabs in the strip (ui/lib/groups.ts).
+#[derive(Serialize, Deserialize, Clone, Default, PartialEq, Debug)]
+pub struct TabGroup {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub color: String,
+    #[serde(default)]
+    pub icon: String,
+    /// Folded to its header.
+    #[serde(default)]
+    pub shut: bool,
 }
 
 /// Pane sizes (ui/lib/actions.ts `Sizes`): each row's share of the height, and each pane's share
@@ -1465,6 +1496,11 @@ pub struct Tabs {
     /// The id of the workspace each tab was opened in (`Store::id`), by position.
     #[serde(default, rename = "workspace")]
     pub workspaces: Vec<String>,
+    /// The tab groups, and the id of the one each tab is in, by position; "" for none.
+    #[serde(default, rename = "in")]
+    pub grouped: Vec<String>,
+    #[serde(default, rename = "group")]
+    pub groups: Vec<TabGroup>,
 }
 
 impl Tabs {
@@ -1472,8 +1508,8 @@ impl Tabs {
         read("tabs", &[], |_| Ok(String::new())).ok().and_then(|t| toml::from_str::<Tabs>(&t).ok()).unwrap_or_default()
     }
 
-    pub fn save(tabs: Vec<Session>, labels: Vec<String>, workspaces: Vec<String>) -> Result<()> {
-        write("tabs", &toml::to_string(&Tabs { tabs, labels, workspaces })?)
+    pub fn save(&self) -> Result<()> {
+        write("tabs", &toml::to_string(self)?)
     }
 }
 

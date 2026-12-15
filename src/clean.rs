@@ -293,7 +293,7 @@ impl Store {
             if !LAYOUTS.contains(&l.arrangement.as_str()) {
                 l.arrangement = "tiles".into();
             }
-            l.panes.truncate(16);
+            l.panes.truncate(64);
             let mut panes = Store { sessions: std::mem::take(&mut l.panes), credentials: self.credentials.clone(), ..Default::default() };
             panes.sanitize();
             l.panes = panes.sessions;
@@ -302,8 +302,15 @@ impl Store {
             if l.at.len() != l.panes.len() {
                 l.at.clear();
             }
-            l.at.iter_mut().for_each(|a| *a = (*a).min(15));
-            l.labels = l.labels.iter().take(l.panes.len()).map(|s| text(s).chars().take(60).collect()).collect();
+            l.at.iter_mut().filter(|a| **a > 15).for_each(|a| *a = crate::config::Layout::OFF_SCREEN);
+            let each = |v: &[String]| v.iter().take(l.panes.len()).map(|s| text(s).chars().take(60).collect()).collect::<Vec<String>>();
+            (l.labels, l.colors, l.grouped) = (each(&l.labels), each(&l.colors), each(&l.grouped));
+            l.zoom.truncate(l.panes.len());
+            l.zoom.iter_mut().for_each(|z| *z = (*z).clamp(-24, 24));
+            l.groups.truncate(64);
+            for g in &mut l.groups {
+                (g.id, g.name, g.color) = (text(&g.id), text(&g.name).chars().take(40).collect(), text(&g.color));
+            }
             let fractions = |v: &[f64]| !v.is_empty() && v.len() <= 16 && v.iter().all(|x| x.is_finite() && *x > 0.0 && *x <= 1.0);
             if l.sizes.as_ref().is_some_and(|s| !fractions(&s.rows) || s.cols.len() != s.rows.len() || !s.cols.iter().all(|c| fractions(c))) {
                 l.sizes = None;
@@ -483,6 +490,34 @@ mod tests {
         s.background_of(&id.replace('0', "f")).unwrap(); // looked at, never set
         s.sanitize();
         assert_eq!(s.workspace_backgrounds.keys().collect::<Vec<_>>(), [id]);
+    }
+
+    /// A layout keeps its tab groups, the tabs of theirs that were in no pane, and the tabs' looks.
+    #[test]
+    fn layouts_keep_tab_groups() {
+        use crate::config::{Kind, Layout, TabGroup};
+        let s = |name: &str| Session::new(name, "", Kind::Telnet { host: name.into(), port: 23 });
+        let g = TabGroup { id: "g".into(), name: "Group1".into(), color: "#FFC20E".into(), icon: "folder".into(), shut: true };
+        let l = Layout {
+            name: "web".into(),
+            arrangement: "single".into(),
+            panes: vec![s("a"), s("b")],
+            at: vec![0, Layout::OFF_SCREEN],
+            labels: vec!["front".into(), String::new()],
+            colors: vec![String::new(), "#5c8df0".into()],
+            zoom: vec![0, 2],
+            groups: vec![g.clone()],
+            grouped: vec!["g".into(), "g".into()],
+            ..Default::default()
+        };
+        let text = toml::to_string(&Store { layouts: vec![l], ..Default::default() }).unwrap();
+        let mut back: Store = toml::from_str(&text).unwrap();
+        back.sanitize();
+        let l = &back.layouts[0];
+        assert_eq!((&l.at[..], &l.groups[..], &l.grouped[..]), (&[0, Layout::OFF_SCREEN][..], &[g][..], &["g".to_string(), "g".into()][..]));
+        assert_eq!((l.colors[1].as_str(), l.zoom[1], l.labels[0].as_str()), ("#5c8df0", 2, "front"));
+        let old: Store = toml::from_str("[[layout]]\nname = \"x\"\n").unwrap();
+        assert!(old.layouts[0].groups.is_empty(), "a layout from before groups");
     }
 
     #[test]

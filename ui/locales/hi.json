@@ -661,7 +661,6 @@
   "No saved layouts yet. Put sessions in panes, then save them as one.": "अभी तक कोई सहेजा गया लेआउट नहीं है। सत्रों को पैन में रखें, फिर उन्हें एक के रूप में सहेजें।",
   "Save the panes as a layout…": "पैन को लेआउट के रूप में सहेजें…",
   "Save layout": "लेआउट सहेजें",
-  "{n} sessions on screen, in this arrangement, with their panes, sizes and tab names. Opening the layout puts each back where it was.": "स्क्रीन पर {n} सत्र, इसी व्यवस्था में, अपने पैन, आकार और टैब नामों के साथ। लेआउट खोलने पर हर एक अपनी पुरानी जगह पर लौट आता है।",
   "e.g. Prod web tier": "जैसे प्रोड वेब टियर",
   "Layout name": "लेआउट का नाम",
   "Bring back into a tab": "टैब में वापस लाएँ",

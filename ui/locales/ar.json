@@ -661,7 +661,6 @@
   "No saved layouts yet. Put sessions in panes, then save them as one.": "لا توجد تخطيطات محفوظة بعد. ضع الجلسات في ألواح ثم احفظها كتخطيط واحد.",
   "Save the panes as a layout…": "حفظ الألواح كتخطيط…",
   "Save layout": "حفظ التخطيط",
-  "{n} sessions on screen, in this arrangement, with their panes, sizes and tab names. Opening the layout puts each back where it was.": "{n} جلسة على الشاشة، بهذا الترتيب، مع ألواحها وأحجامها وأسماء ألسنتها. فتح التخطيط يعيد كل جلسة إلى مكانها.",
   "e.g. Prod web tier": "مثال: طبقة الويب للإنتاج",
   "Layout name": "اسم التخطيط",
   "Bring back into a tab": "إعادة إلى لسان",

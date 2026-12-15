@@ -661,7 +661,6 @@
   "No saved layouts yet. Put sessions in panes, then save them as one.": "Inga sparade layouter än. Lägg sessioner i paneler och spara dem sedan som en.",
   "Save the panes as a layout…": "Spara panelerna som en layout…",
   "Save layout": "Spara layout",
-  "{n} sessions on screen, in this arrangement, with their panes, sizes and tab names. Opening the layout puts each back where it was.": "{n} sessioner på skärmen, i den här uppsättningen, med sina paneler, storlekar och flaknamn. När du öppnar layouten hamnar var och en tillbaka där den var.",
   "e.g. Prod web tier": "t.ex. Prod-webbnivå",
   "Layout name": "Layoutens namn",
   "Bring back into a tab": "Ta tillbaka till en flik",

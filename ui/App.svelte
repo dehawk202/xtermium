@@ -6,6 +6,7 @@
   import { listen } from "@tauri-apps/api/event";
   import { getCurrentWebview } from "@tauri-apps/api/webview";
   import { bindings, cell, chord, DIRECTIONS, EDGES, even, fill as fillIn, follow, MOVES, neighbour, nudge, resize as resized, placeholders, tile, tileRows, zoomed, type Filter, type Sizes } from "./lib/actions";
+  import { arrange, dropPart, GROUP_ICON, groupAt, newGroup, type TabGroup } from "./lib/groups";
   import { AGENT_DOES, broadcasts, COLORS, here, isDesktop, joinsBroadcast, MCP_TOOLS, newSession, openUrl, seeThrough, SKILL_TOOLS, type AgentAnswer, type AgentQuestion, type CoopRemote, type Meta, type SavedLayout, type Session, type Snippet, type Update } from "./lib/api";
   import Guide, { guideRows, type Step } from "./lib/Guide.svelte";
   import Logo from "./lib/Logo.svelte";
@@ -32,8 +33,9 @@
   import Credentials from "./lib/Credentials.svelte";
   import StatusBar from "./lib/StatusBar.svelte";
   import { _, N_, setLanguage } from "./lib/i18n.svelte";
-  import { app, boot, dismiss, guideDone, lastWorkspace, lock, lookOf, notify, saveStore, shortcut, standingBy, stepWorkspace, tell, tip, toast, toasts, sessionId, sessionKey, siteIcon, syncNow, takeRestore, workspaceOp, type SyncSide } from "./lib/state.svelte";
+  import { app, boot, dismiss, guideDone, lastWorkspace, lock, lookOf, notify, restoredGroups, saveStore, shortcut, standingBy, stepWorkspace, tell, tip, toast, toasts, sessionId, sessionKey, siteIcon, syncNow, takeRestore, workspaceOp, type SyncSide } from "./lib/state.svelte";
   import Terminal, { IGNORED } from "./lib/Terminal.svelte";
+  import Appearance from "./lib/Appearance.svelte";
   import TitleBar from "./lib/TitleBar.svelte";
   import WorkspacePicker from "./lib/WorkspacePicker.svelte";
   import Tunnels from "./lib/Tunnels.svelte";
@@ -55,6 +57,8 @@
     connected?: boolean;
     label?: string;
     color?: string;
+    /** The tab group it's in, by id. */
+    group?: string;
     /** Running in the background: off the strip and the panes, listed under Tasks. */
     background?: boolean;
     /** Points added to its font size (Ctrl+= and Ctrl+- zoom one tab). */
@@ -128,8 +132,10 @@
   boot().then(() => {
     ready = true;
     applyCustomCss();
-    for (const [s, label, workspace] of takeRestore()) {
+    groups = restoredGroups;
+    for (const [s, label, workspace, group] of takeRestore()) {
       const key = open(s);
+      if (key !== undefined && group) update(key, { group });
       if (key !== undefined && label) update(key, { label });
       if (key !== undefined && workspace !== undefined) update(key, { workspace });
     }
@@ -211,8 +217,10 @@
     });
     const labels = kept.map((t) => t.label ?? "");
     const workspaces = kept.map((t) => t.workspace);
+    const grouped = kept.map((t) => t.group ?? "");
+    const groupsNow = $state.snapshot(groups);
     clearTimeout(tabsTimer);
-    tabsTimer = setTimeout(() => invoke("save_tabs", { tabs: list, labels, workspaces }).catch((e) => (app.status = String(e))), 300);
+    tabsTimer = setTimeout(() => invoke("save_tabs", { tabs: list, labels, workspaces, grouped, groups: groupsNow }).catch((e) => (app.status = String(e))), 300);
   });
 
   // Broadcast outlines animate as one: every outline animation starts at the same moment, so
@@ -228,6 +236,70 @@
   // ---- tabs and panes ----
   /** The tabs in the strip: all but the background and detached ones. */
   const strip = $derived(tabs.filter((t) => !t.background && !t.detached && !t.closed && inWorkspace(t)));
+  // ---- tab groups (groups.ts): a header in the strip, its tabs after it ----
+  let groups = $state<TabGroup[]>([]);
+  const groupOf = (t: Tab) => groups.find((g) => g.id === t.group);
+  /** The tabs the strip draws: not those of a folded group. */
+  const seen = $derived(strip.filter((t) => !groupOf(t)?.shut));
+  /** The strip as drawn: each group's header before its tabs. */
+  const entries = $derived.by(() => {
+    const out: ({ id: string; g: TabGroup; t?: undefined } | { id: string; t: Tab; g?: undefined })[] = [];
+    const led = new Set<string>();
+    for (const t of strip) {
+      const g = groupOf(t);
+      if (g && !led.has(g.id)) (led.add(g.id), out.push({ id: g.id, g }));
+      if (!g?.shut) out.push({ id: `t${t.key}`, t });
+    }
+    return out;
+  });
+  const inGroup = (g: TabGroup) => strip.filter((t) => t.group === g.id);
+  /** Puts the tabs in order and lets go of groups with none left. */
+  function regroup() {
+    tabs = arrange(tabs);
+    groups = groups.filter((g) => tabs.some((t) => t.group === g.id));
+  }
+  // A group goes with its last tab, however that went.
+  $effect(() => {
+    const used = new Set(tabs.map((t) => t.group));
+    untrack(() => ready && groups.some((g) => !used.has(g.id)) && (groups = groups.filter((g) => used.has(g.id))));
+  });
+  /** A new group of these tabs, where the first of them is. */
+  function group(keys: number[]) {
+    const g = newGroup(groups, crypto.randomUUID());
+    groups.push(g);
+    for (const t of tabs) if (keys.includes(t.key)) t.group = g.id;
+    regroup();
+  }
+  /** Puts a tab at the end of a group; null takes it out, to right after it. */
+  function setGroup(key: number, g: TabGroup | null) {
+    const t = tabs.find((t) => t.key === key);
+    if (!t) return;
+    const old = t.group;
+    const last = tabs.filter((x) => x !== t && x.group === (g?.id ?? old)).at(-1);
+    t.group = g?.id;
+    if (last) {
+      tabs.splice(tabs.indexOf(t), 1);
+      tabs.splice(tabs.indexOf(last) + 1, 0, t);
+    }
+    regroup();
+  }
+  function ungroup(g: TabGroup) {
+    for (const t of tabs) if (t.group === g.id) t.group = undefined;
+    regroup();
+  }
+  /** Closes a group's tabs, as "Close other tabs" does: no question for each, and a way back. */
+  const closeGroup = (g: TabGroup) => closeAll(inGroup(g));
+  /** A header's right-click menu, and the group whose name, colour and icon are being changed. */
+  let groupMenu = $state<{ x: number; y: number; id: string } | null>(null);
+  let editGroup = $state<TabGroup | null>(null);
+  function saveGroup() {
+    const ed = editGroup;
+    const g = groups.find((g) => g.id === ed?.id);
+    if (ed && g) Object.assign(g, { ...$state.snapshot(ed), name: ed.name.trim() || g.name });
+    editGroup = null;
+    tick().then(refocus);
+  }
+
   /** Background and detached tabs, and closed ones while they can still be reopened, as Tasks lists them. */
   const tasks = $derived(tabs.filter((t) => t.background || t.detached || t.closed));
   const count = (l: Layout) => (l === "tiles" ? Math.max(1, strip.length) : GRID[l][0] * GRID[l][1]);
@@ -532,6 +604,9 @@
     if (t?.closed) return reopen(key);
     // Brought back from Tasks, it joins the workspace in use: the strip may keep to that one.
     if (t?.background) update(key, { background: false, workspace: app.store.id });
+    // A folded group opens for a tab of its own.
+    const g = t && groupOf(t);
+    if (g?.shut) g.shut = false;
     const p = panes.indexOf(key);
     if (p >= 0) focus = p;
     else if (!tiling) panes[focus] = key;
@@ -632,7 +707,11 @@
   /** Close every tab in the strip but `key` (`right`: only those after it). */
   function closeOthers(key: number, right = false) {
     const from = strip.findIndex((t) => t.key === key);
-    const gone = strip.filter((t, i) => t.key !== key && (!right || i > from));
+    closeAll(strip.filter((t, i) => t.key !== key && (!right || i > from)));
+  }
+
+  /** Closes these tabs, picked by name from a menu. */
+  function closeAll(gone: Tab[]) {
     // Asked for by name from the menu: no "close it anyway?" for each one. What was still
     // connected is named afterwards, with a way to connect again.
     const live = gone.filter((t) => t.alive);
@@ -780,17 +859,26 @@
   /** The tabs on screen, in tab-strip order: what a layout saves. */
   const onScreen = $derived(strip.filter((t) => panes.includes(t.key) && !coopTab(t)));
 
-  /** Saves the tabs on screen: their sessions in strip order, the pane each is in, the names
-   *  they were given, and the panes' sizes. */
+  /** What `at` says of a layout's tab that was in no pane (src/config.rs `OFF_SCREEN`). */
+  const OFF_SCREEN = 255;
+  /** What a layout saves: the tabs on screen, and every tab of the groups in the strip. */
+  const laidOut = $derived(strip.filter((t) => (panes.includes(t.key) || t.group) && !coopTab(t)));
+
+  /** Saves the tabs on screen and the tab groups: their sessions in strip order, the pane each is
+   *  in, their names, colours and groups, and the panes' sizes. */
   function saveLayout(name: string) {
     name = name.trim();
     if (!name || !onScreen.length) return;
     const l: SavedLayout = {
       name,
       arrangement: layout,
-      pane: onScreen.map((t) => $state.snapshot(t.session)),
-      at: onScreen.map((t) => panes.indexOf(t.key)),
-      label: onScreen.map((t) => t.label ?? ""),
+      pane: laidOut.map((t) => $state.snapshot(t.session)),
+      at: laidOut.map((t) => (panes.includes(t.key) ? panes.indexOf(t.key) : OFF_SCREEN)),
+      label: laidOut.map((t) => t.label ?? ""),
+      color: laidOut.map((t) => t.color ?? ""),
+      zoom: laidOut.map((t) => t.zoom ?? 0),
+      in: laidOut.map((t) => t.group ?? ""),
+      groups: $state.snapshot(groups.filter((g) => laidOut.some((t) => t.group === g.id))),
       sizes: $state.snapshot(current),
     };
     const at = app.store.layout.findIndex((x) => x.name === name);
@@ -809,18 +897,25 @@
     setLayout(l.arrangement as Layout);
     panes = layout === "tiles" ? [] : panes.map(() => null);
     focus = 0;
+    // New groups each time: the layout may be open already.
+    const made = new Map((l.groups ?? []).map((g) => [g.id, { ...$state.snapshot(g), id: crypto.randomUUID() as string }]));
+    groups.push(...made.values());
     const keys = l.pane.map((s, i) => {
       const key = open(app.store.session.find((x) => sessionKey(x) === sessionKey(s)) ?? s);
       const t = tabs.find((t) => t.key === key);
-      if (t && l.label?.[i]) t.label = l.label[i];
+      if (t) Object.assign(t, { label: l.label?.[i] || undefined, color: l.color?.[i] || undefined, zoom: l.zoom?.[i] || undefined, group: made.get(l.in?.[i] ?? "")?.id });
       return key;
     });
+    regroup();
     // Each back in its own pane (open() filled them one after another); tiles have no places.
     const at = l.at;
     if (layout !== "tiles" && at?.length === keys.length) {
       panes = panes.map(() => null);
       keys.forEach((k, i) => k !== undefined && at[i] < panes.length && (panes[at[i]] = k));
       focus = Math.max(0, panes.findIndex((p) => p !== null));
+    } else if (layout === "tiles" && at?.length === keys.length) {
+      const tiled = keys.filter((k, i): k is number => k !== undefined && at[i] !== OFF_SCREEN);
+      if (tiled.length) [panes, focus] = [tiled, 0];
     }
     // The saved sizes, if they fit this arrangement's shape.
     const s = l.sizes;
@@ -867,43 +962,70 @@
   let dragging = $state<number | null>(null);
   let dropOn = $state<number | null>(null);
   let dropAt = $state<number | null>(null);
+  /** The tab, or the group's header, the dragged tab would be grouped with; where the hint hangs. */
+  let dropInto = $state<{ tab?: number; group?: string; x: number; y: number } | null>(null);
+  /** The group being dragged by its header. */
+  let draggingGroup = $state<string | null>(null);
+  /** Over the strip's empty end: the tab goes last, and out of its group. */
+  let dropFree = false;
   /** A drag just ended: the click it ends with isn't a click on the tab. */
   let dragged = false;
 
   /** Watches a press on a tab (`fromStrip`) or a status bar: once it moves, it's a drag. */
-  function dragStart(e: PointerEvent, key: number, fromStrip: boolean) {
+  function dragStart(e: PointerEvent, key: number | string, fromStrip: boolean) {
+    /** A group's header is dragged by its id: it moves along the strip, with its tabs. */
+    const header = typeof key === "string";
     if (e.button !== 0 || (e.target as HTMLElement).closest("input, .close")) return;
     const el = e.currentTarget as HTMLElement;
     const [x0, y0] = [e.clientX, e.clientY];
     dragged = false;
     const move = (m: PointerEvent) => {
-      if (dragging === null) {
+      if (dragging === null && draggingGroup === null) {
         if (Math.hypot(m.clientX - x0, m.clientY - y0) < 6) return;
         // Held from here on, even over a website's view in another pane.
         el.setPointerCapture(m.pointerId);
-        [dragging, dragged] = [key, true];
+        if (header) draggingGroup = key;
+        else dragging = key;
+        dragged = true;
       }
       const under = document.elementFromPoint(m.clientX, m.clientY);
-      const pane = under?.closest<HTMLElement>(".drop");
+      const pane = header ? null : under?.closest<HTMLElement>(".drop");
       dropOn = pane ? Number(pane.dataset.pane) : null;
       const row = fromStrip ? under?.closest(".tabs") : null;
-      if (!row) return void (dropAt = null);
-      // Before the first tab whose middle is past the pointer.
-      const at = [...row.querySelectorAll(".tab")].findIndex((t) => {
-        const r = t.getBoundingClientRect();
-        return m.clientX < r.left + r.width / 2;
-      });
-      dropAt = at < 0 ? strip.length : at;
+      [dropInto, dropAt, dropFree] = [null, null, false];
+      if (!row) return;
+      // A tab's middle, or a group's header, groups the two; a tab's ends are the place before or
+      // after it. Past the last one is the end.
+      const el2 = under?.closest<HTMLElement>("[data-tab], [data-group]");
+      const rtl = document.documentElement.dir === "rtl";
+      if (!el2) return void ([dropAt, dropFree] = [strip.length, true]);
+      const r = el2.getBoundingClientRect();
+      const hint = { x: r.left + r.width / 2, y: r.bottom };
+      const g = el2.dataset.group;
+      if (g) {
+        if (!header && strip.find((t) => t.key === key)?.group !== g) dropInto = { group: g, ...hint };
+        else if (header && g !== key) dropAt = strip.findIndex((t) => t.group === g);
+        return;
+      }
+      const at = strip.findIndex((t) => t.key === Number(el2.dataset.tab));
+      const part = rtl ? dropPart(-m.clientX, -r.right, -r.left) : dropPart(m.clientX, r.left, r.right);
+      if (strip[at].key === key) return;
+      const mine = header ? undefined : strip.find((t) => t.key === key)?.group;
+      // Within its own group a tab only changes places, and so does a whole group.
+      if (!header && part === "into" && !(mine && strip[at].group === mine)) dropInto = { tab: strip[at].key, ...hint };
+      else dropAt = part === "before" || (part === "into" && (m.clientX < hint.x) !== rtl) ? at : at + 1;
     };
     const end = (u: PointerEvent) => {
       removeEventListener("pointermove", move);
       removeEventListener("pointerup", end);
       removeEventListener("pointercancel", end);
       if (dragging !== null && u.type === "pointerup") {
-        if (dropAt !== null) reorder(dragging, dropAt);
+        if (dropInto) joinTo(dragging, dropInto);
+        else if (dropAt !== null) reorder(dragging, dropAt, dropFree);
         else if (dropOn !== null) drop(dragging, dropOn);
       }
-      [dragging, dropOn, dropAt] = [null, null, null];
+      if (draggingGroup !== null && u.type === "pointerup" && dropAt !== null) moveGroup(draggingGroup, dropAt);
+      [dragging, draggingGroup, dropOn, dropAt, dropInto] = [null, null, null, null, null];
       // The click comes right after the release, if at all.
       setTimeout(() => (dragged = false));
     };
@@ -922,12 +1044,45 @@
   }
 
   /** Moves a tab to place `at` in the strip (counted before it moves): before the tab there. */
-  function reorder(key: number, at: number) {
+  function reorder(key: number, at: number, free = false) {
     const t = tabs.find((t) => t.key === key)!;
+    const into = free ? undefined : groupAt(strip, key, at);
     const before = strip[at];
-    if (before === t) return;
-    tabs.splice(tabs.indexOf(t), 1);
-    tabs.splice(before ? tabs.indexOf(before) : tabs.length, 0, t);
+    if (before !== t) {
+      tabs.splice(tabs.indexOf(t), 1);
+      tabs.splice(before ? tabs.indexOf(before) : tabs.length, 0, t);
+    }
+    t.group = into;
+    regroup();
+    tick().then(refocus);
+  }
+
+  /** Drops a tab on another, or on a group's header: it joins that one's group, or the two make one. */
+  function joinTo(key: number, on: { tab?: number; group?: string }) {
+    const t = strip.find((t) => t.key === on.tab);
+    const g = groups.find((g) => g.id === (on.group ?? t?.group));
+    if (g) setGroup(key, g);
+    else if (t) {
+      // Beside the tab it was dropped on, which keeps its place.
+      const d = tabs.find((t) => t.key === key)!;
+      tabs.splice(tabs.indexOf(d), 1);
+      tabs.splice(tabs.indexOf(t) + 1, 0, d);
+      group([key, t.key]);
+    }
+    tick().then(refocus);
+  }
+
+  /** Moves a group, its tabs with it, to before `strip[at]`, or before the group that one is in. */
+  function moveGroup(id: string, at: number) {
+    let before: Tab | undefined = strip[at];
+    if (before?.group === id) return;
+    // Inside another group there is no place for it: past that one when it was dropped after its first tab.
+    const g = before?.group;
+    if (g && strip[at - 1]?.group === g) before = strip.slice(at).find((t) => t.group !== g);
+    const moved = tabs.filter((t) => t.group === id);
+    const rest = tabs.filter((t) => t.group !== id);
+    rest.splice(before ? rest.indexOf(before) : rest.length, 0, ...moved);
+    tabs = rest;
     tick().then(refocus);
   }
 
@@ -983,6 +1138,13 @@
   /** The tab strip's right-click menu. */
   let tabMenu = $state<{ x: number; y: number; key: number } | null>(null);
 
+  /** The same session in a tab of its own, in the same group. */
+  function duplicate(t: Tab) {
+    const key = open(t.session);
+    const g = groupOf(t);
+    if (g && key !== undefined) setGroup(key, g);
+  }
+
   /** Connect again: a new key remounts the tab's view, which drops the old connection. */
   function reconnect(key: number) {
     const t = tabs.find((t) => t.key === key);
@@ -1002,9 +1164,11 @@
 
   /** Show the next (or previous) tab after the focused one. */
   function cycle(by: number) {
-    if (!strip.length) return;
-    const i = strip.findIndex((t) => t.key === panes[focus]);
-    show(strip[(i + by + strip.length) % strip.length].key);
+    // Past folded groups, unless there is nothing else.
+    const list = seen.length ? seen : strip;
+    if (!list.length) return;
+    const i = list.findIndex((t) => t.key === panes[focus]);
+    show(list[(i + by + list.length) % list.length].key);
   }
 
   const update = (key: number, patch: Partial<Tab>) => {
@@ -1329,7 +1493,7 @@
       return;
     }
     const n = /^tab-(\d)$/.exec(id);
-    if (n) return void (strip[+n[1] - 1] && show(strip[+n[1] - 1].key));
+    if (n) return void (seen[+n[1] - 1] && show(seen[+n[1] - 1].key));
     if (id.startsWith("layout-")) return setLayout(id.slice(7) as Layout);
     switch (id) {
       case "palette":
@@ -1368,7 +1532,7 @@
         if (t && !coopTab(t)) reconnect(t.key);
         break;
       case "duplicate-tab":
-        if (t && !coopTab(t)) open(t.session);
+        if (t && !coopTab(t)) duplicate(t);
         break;
       case "detach-tab":
         if (t) detach(t.key);
@@ -1726,7 +1890,7 @@
   onkeydowncapture={keydown}
   oninputcapture={cleanInput}
   onchangecapture={clampNumber}
-  onclick={() => ([tabMenu, showTasks, layoutsMenu, workspaceMenu, allTabs] = [null, null, null, null, null])}
+  onclick={() => ([tabMenu, groupMenu, showTasks, layoutsMenu, workspaceMenu, allTabs] = [null, null, null, null, null, null])}
   onpointerdown={(e) => guidePop && !(e.target as Element).closest?.(".guide-pop, .guide-button") && closeGuide()}
 />
 
@@ -1804,17 +1968,51 @@
           onscroll={measureTabs}
           onwheel={(e) => !e.deltaX && (e.currentTarget.scrollLeft += e.deltaY)}
         >
-          {#each strip as t, i (t.key)}
+          {#each entries as en (en.id)}
+            {#if en.g}
+              {@const g = en.g}
+              {@const n = inGroup(g).length}
+              {@const at = strip.findIndex((t) => t.group === g.id)}
+              <!-- a group's header: folds and opens it, drags it, and takes tabs dropped on it -->
+              <button
+                class="flat tab-group"
+                class:shut={g.shut}
+                class:active={g.shut && activeTab?.group === g.id}
+                class:lifted={draggingGroup === g.id}
+                class:join={dropInto?.group === g.id}
+                class:before={draggingGroup !== null && dropAt === at}
+                data-group={g.id}
+                style:--g={g.color || "var(--weak)"}
+                aria-expanded={!g.shut}
+                aria-label={_("Group {name}: {n} tabs", { name: g.name, n })}
+                title={g.shut ? inGroup(g).map(titleOf).join("\n") : g.name}
+                onpointerdown={(e) => dragStart(e, g.id, true)}
+                onclick={() => !dragged && (g.shut = !g.shut)}
+                oncontextmenu={(e) => {
+                  e.preventDefault();
+                  groupMenu = { x: e.clientX, y: e.clientY, id: g.id };
+                }}
+              >
+                <SessionIcon icon={g.icon || GROUP_ICON} size={15} /><span class="title">{g.name}</span>{#if g.shut}<span class="count">{n}</span>{/if}
+              </button>
+            {:else}
+            {@const t = en.t!}
+            {@const i = strip.indexOf(t)}
             {@const look = lookOf(t.session)}
+            {@const g = groupOf(t)}
             <!-- svelte-ignore a11y_no_static_element_interactions -->
             <div
               class="tab"
+              class:grouped={!!g}
+              class:join={dropInto?.tab === t.key}
+              data-tab={t.key}
+              style:--g={g?.color || "var(--gold-fill)"}
               class:active={t.key === panes[focus]}
               class:visible={panes.includes(t.key)}
               class:dead={!t.alive}
               class:lifted={dragging === t.key}
               class:before={dropAt === i}
-              class:after={dropAt === strip.length && i === strip.length - 1}
+              class:after={dropAt === strip.length && t === seen.at(-1)}
               style:--kind={t.alive ? look.color : "var(--warn)"}
               style:--tint={(t.alive && (t.color || look.tint)) || null}
               onpointerdown={(e) => renaming !== t.key && dragStart(e, t.key, true)}
@@ -1866,6 +2064,7 @@
               {/if}
               <button class="flat icon-only close" title={tip(_("Close"), "close-tab")} onclick={() => close(t.key)}><Icon name="x" size={15} /></button>
             </div>
+            {/if}
           {/each}
         </div>
         </div>
@@ -2216,7 +2415,7 @@
         {/each}
       </div>
       <button disabled={!t || !!coopTab(t)} onclick={() => reconnect(k)}><Icon name="refresh" />{_("Reconnect tab")}{@render keys("reconnect")}</button>
-      <button disabled={!t || !!coopTab(t)} onclick={() => t && open(t.session)}><Icon name="copy" />{_("Duplicate tab")}{@render keys("duplicate-tab")}</button>
+      <button disabled={!t || !!coopTab(t)} onclick={() => t && duplicate(t)}><Icon name="copy" />{_("Duplicate tab")}{@render keys("duplicate-tab")}</button>
       <button disabled={!t || !detachable(t.session.kind)} onclick={() => detach(k)}><Icon name="log-out" />{_("Move to a new window")}{@render keys("detach-tab")}</button>
       <!-- Only the ring's owner shares: your own tabs, and not the kinds that can't be (the tooltip says why). -->
       {#if t && app.coop.ring?.owner && !standingBy() && !coopTab(t)}
@@ -2234,7 +2433,12 @@
           onclick={() => openInCode(t)}><Icon name="folder-open" />{_("Open the folder in VS Code")}</button
         >
       {/if}
-      <button onclick={() => toBackground(k)}><Icon name="layers" />{_("Run in the background")}</button>
+      <button class="sep" onclick={() => group([k])}><Icon name="folder-plus" />{_("New group")}</button>
+      {#each groups.filter((g) => g.id !== t?.group && inGroup(g).length) as g (g.id)}
+        <button onclick={() => setGroup(k, g)}><SessionIcon icon={g.icon || GROUP_ICON} color={g.color} size={18} />{_("Move to {name}", { name: g.name })}</button>
+      {/each}
+      {#if t?.group}<button onclick={() => setGroup(k, null)}>{_("Take out of the group")}</button>{/if}
+      <button class="sep" onclick={() => toBackground(k)}><Icon name="layers" />{_("Run in the background")}</button>
       {#if app.workspaces.length && app.settings}
         {@const s = app.settings}
         <button class="sep" role="menuitemcheckbox" aria-checked={s.tabs_by_workspace} onclick={() => (s.tabs_by_workspace = !s.tabs_by_workspace)}>
@@ -2245,6 +2449,37 @@
       <button disabled={strip.length < 2} onclick={() => closeOthers(k)}>{_("Close other tabs")}</button>
       <button disabled={strip.at(-1)?.key === k} onclick={() => closeOthers(k, true)}>{_("Close tabs to the right")}</button>
     </div>
+  {/if}
+  {#if groupMenu}
+    {@const g = groups.find((g) => g.id === groupMenu!.id)}
+    {#if g}
+      <div class="menu" {@attach menu(() => (groupMenu = null), groupMenu.x, groupMenu.y)}>
+        <button onclick={() => (editGroup = $state.snapshot(g))}><Icon name="edit" />{_("Name, colour and icon…")}</button>
+        <button onclick={() => (g.shut = !g.shut)}><Icon name={g.shut ? "folder-open" : "folder"} />{g.shut ? _("Unfold the group") : _("Fold the group")}</button>
+        <button onclick={() => ungroup(g)}>{_("Ungroup")}</button>
+        <button class="sep" onclick={() => closeGroup(g)}><Icon name="x" />{_("Close the group's tabs")}</button>
+      </div>
+    {/if}
+  {/if}
+  {#if editGroup}
+    {@const ed = editGroup}
+    <Modal title={_("Tab group")} width={610} onclose={() => ((editGroup = null), refocus())}>
+      <div class="form">
+        <span>{_("Name")}</span>
+        <input bind:value={ed.name} maxlength="40" {@attach (el) => (el.focus(), el.select())} onkeydown={(e) => e.key === "Enter" && (e.preventDefault(), saveGroup())} />
+        <Appearance bind:color={ed.color} bind:icon={ed.icon} fallbackIcon={GROUP_ICON} fallbackColor="var(--weak)" />
+      </div>
+      <div class="row">
+        <button class="primary" onclick={saveGroup}>{_("Save")}</button>
+        <button onclick={() => ((editGroup = null), refocus())}>{_("Cancel")}</button>
+      </div>
+    </Modal>
+  {/if}
+  {#if dropInto}
+    {@const t = strip.find((t) => t.key === dropInto!.tab)}
+    {@const g = groups.find((g) => g.id === (dropInto!.group ?? t?.group))}
+    <!-- what letting go does, under the tab it's about -->
+    <div class="join-hint" aria-hidden="true" style:left="{dropInto.x}px" style:top="{dropInto.y}px">{g ? _("Add to {name}", { name: g.name }) : _("New group with {name}", { name: t ? titleOf(t) : "" })}</div>
   {/if}
   {#if workspaceMenu}
     <WorkspacePicker x={workspaceMenu.x} y={workspaceMenu.y} width={workspaceMenu.w} onclose={() => ((workspaceMenu = null), refocus())} />
@@ -2266,7 +2501,7 @@
   {/if}
   {#if naming !== null}
     <Modal title={_("Save layout")} width={377} onclose={() => ((naming = null), refocus())}>
-      <p class="weak">{_("{n} sessions on screen, in this arrangement, with their panes, sizes and tab names. Opening the layout puts each back where it was.", { n: onScreen.length })}</p>
+      <p class="weak">{_("{n} sessions: the ones on screen and those in tab groups, with their panes, sizes, names, colours and groups. Opening the layout puts each back where it was.", { n: laidOut.length })}</p>
       <input
         bind:value={naming}
         list="layout-names"
@@ -3050,7 +3285,78 @@
   .tab.lifted {
     opacity: var(--dim);
   }
+  /* a tab group: its header in the group's colour, then its tabs under a line of it */
+  .tab-group {
+    position: relative;
+    flex: none;
+    align-self: center;
+    gap: 5px;
+    min-height: var(--row);
+    margin: 0 5px;
+    padding: 0 8px;
+    border: 1px solid color-mix(in srgb, var(--g) 55%, transparent);
+    border-radius: var(--r-control);
+    background: color-mix(in srgb, var(--g) 13%, transparent);
+    color: oklab(from var(--g) clamp(var(--tint-lo), l, var(--tint-hi)) a b);
+    font-weight: 500;
+    touch-action: none;
+  }
+  .tab-group:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--g) 21%, transparent);
+    color: oklab(from var(--g) clamp(var(--tint-lo), l, var(--tint-hi)) a b);
+  }
+  .tab-group .title {
+    max-width: 144px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .tab-group .count {
+    font-size: var(--t-s);
+    opacity: 0.75;
+  }
+  /* folded over the tab in use: the accent's line the tab itself would wear */
+  .tab-group.active {
+    box-shadow: 0 2px var(--gold-fill);
+  }
+  .tab-group.lifted {
+    opacity: var(--dim);
+  }
+  .tab.grouped:not(.active) {
+    box-shadow: inset 0 -2px color-mix(in srgb, var(--g) 55%, transparent);
+  }
+  /* A tab held over another's middle, or over a header: the two light up as one, in the group's
+     colour, before anything is let go. */
+  .tab,
+  .tab-group {
+    transition:
+      background-color var(--move) var(--ease-out),
+      box-shadow var(--move) var(--ease-out),
+      opacity var(--move);
+  }
+  .tab.join,
+  .tab-group.join {
+    background: color-mix(in srgb, var(--g) 21%, transparent);
+    box-shadow: inset 0 0 0 2px var(--g);
+    color: var(--fg);
+  }
+  .join-hint {
+    position: fixed;
+    z-index: 30;
+    transform: translateX(-50%);
+    margin-top: 5px;
+    padding: 3px 8px;
+    border: 1px solid var(--line);
+    border-radius: var(--r-control);
+    background: rgba(var(--panel-rgb), var(--float-alpha));
+    box-shadow: var(--shadow-menu);
+    font-size: var(--t-s);
+    white-space: nowrap;
+    pointer-events: none;
+    animation: fade-in var(--move) var(--ease-out);
+  }
   /* where a dragged tab would go: a bar at this tab's start (or the last one's end) */
+  .tab-group.before::after,
   .tab.before::after,
   .tab.after::after {
     content: "";
@@ -3059,6 +3365,9 @@
     bottom: 5px;
     width: 2px;
     background: var(--gold);
+  }
+  .tab-group.before::after {
+    inset-inline-start: -5px;
   }
   .tab.before::after {
     inset-inline-start: 0;

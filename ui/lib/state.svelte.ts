@@ -5,6 +5,7 @@ import { keysOf, shown } from "./actions";
 import { listen } from "@tauri-apps/api/event";
 import { memberColor } from "./coop";
 import { COLORS, KIND_COLOR, KIND_ICON, OWNER_COLOR, system, type Background, type CoopClick, type CoopControl, type CoopCursor, type CoopEvent, type CoopSelection, type CoopRemote, type CoopRing, type Session, type Scheme, type Settings, type Store, type WorkspaceInfo, type Workspaces } from "./api";
+import type { TabGroup } from "./groups";
 import { _, setLanguage } from "./i18n.svelte";
 import { shrinkIcon } from "./images";
 import { oneAtATime } from "./serial";
@@ -167,8 +168,10 @@ invoke<CoopEvent>("coop_state")
   .catch(() => {});
 
 /** Tabs to reopen, with the names they were given, handed over once by boot(). */
-let restore: [Session, string, string | undefined][] = [];
+let restore: [Session, string, string | undefined, string | undefined][] = [];
 export const takeRestore = () => restore.splice(0);
+/** The groups the reopened tabs were in. */
+export let restoredGroups: TabGroup[] = [];
 
 /** Fields an older or empty store leaves out. */
 function filled(s: Store): Store {
@@ -442,7 +445,8 @@ export function siteIcon(s: Session) {
 export async function boot() {
   const b = await invoke<import("./api").Boot>("boot");
   await setLanguage(b.settings.language);
-  restore = b.tabs.map((s, i) => [s, b.labels[i] ?? "", b.tab_workspaces[i]]);
+  restore = b.tabs.map((s, i) => [s, b.labels[i] ?? "", b.tab_workspaces[i], b.tab_grouped[i]]);
+  restoredGroups = b.tab_groups;
   useWorkspaces(b);
   system.os = b.os;
   Object.assign(app, {

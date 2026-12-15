@@ -661,7 +661,6 @@
   "No saved layouts yet. Put sessions in panes, then save them as one.": "还没有已保存的布局。把会话放进窗格，然后保存为一个布局。",
   "Save the panes as a layout…": "将窗格保存为布局…",
   "Save layout": "保存布局",
-  "{n} sessions on screen, in this arrangement, with their panes, sizes and tab names. Opening the layout puts each back where it was.": "屏幕上的 {n} 个会话，按当前排列保存，包括窗格、大小和标签页名称。打开布局时，每个会话都会回到原来的位置。",
   "e.g. Prod web tier": "例如：生产 Web 层",
   "Layout name": "布局名称",
   "Bring back into a tab": "放回标签页",

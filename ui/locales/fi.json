@@ -794,7 +794,6 @@
   "The shell doesn't report its folder, so your home folder on the host opens.": "Komentotulkki ei ilmoita kansiotaan, joten isännän kotikansio avataan.",
   "The shell doesn't report its folder, so the tab's starting folder opens.": "Komentotulkki ei ilmoita kansiotaan, joten välilehden aloituskansio avataan.",
   "Open the folder in VS Code": "Avaa kansio VS Codessa",
-  "{n} sessions on screen, in this arrangement, with their panes, sizes and tab names. Opening the layout puts each back where it was.": "{n} istuntoa näytöllä tässä järjestelyssä ruutuineen, kokoineen ja välilehtien nimineen. Asettelun avaaminen palauttaa kunkin takaisin paikalleen.",
   "custom.css changed": "custom.css muuttui",
   "Your custom.css isn't the one you kept. It's on now: keep this look?": "Nykyinen custom.css ei ole se, jonka säilytit. Se on nyt käytössä: säilytetäänkö tämä ulkoasu?",
   "Without an answer it comes off in {s} s.": "Ilman vastausta se poistetaan {s} s kuluttua.",

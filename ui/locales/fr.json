@@ -661,7 +661,6 @@
   "No saved layouts yet. Put sessions in panes, then save them as one.": "Pas encore de dispositions enregistrées. Placez des sessions dans des volets, puis enregistrez-les ensemble.",
   "Save the panes as a layout…": "Enregistrer les volets comme disposition…",
   "Save layout": "Enregistrer la disposition",
-  "{n} sessions on screen, in this arrangement, with their panes, sizes and tab names. Opening the layout puts each back where it was.": "{n} sessions à l'écran, dans cet agencement, avec leurs volets, tailles et noms d'onglets. Ouvrir la disposition remet chacune à sa place.",
   "e.g. Prod web tier": "p. ex. Frontaux web de prod",
   "Layout name": "Nom de la disposition",
   "Bring back into a tab": "Remettre dans un onglet",

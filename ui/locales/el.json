@@ -661,7 +661,6 @@
   "No saved layouts yet. Put sessions in panes, then save them as one.": "Δεν υπάρχουν αποθηκευμένες διατάξεις ακόμη. Βάλτε συνεδρίες σε πλαίσια και αποθηκεύστε τις ως μία.",
   "Save the panes as a layout…": "Αποθήκευση των πλαισίων ως διάταξη…",
   "Save layout": "Αποθήκευση διάταξης",
-  "{n} sessions on screen, in this arrangement, with their panes, sizes and tab names. Opening the layout puts each back where it was.": "{n} συνεδρίες στην οθόνη, με αυτή τη διάταξη, με τα πλαίσια, τα μεγέθη και τα ονόματα καρτελών τους. Το άνοιγμα της διάταξης βάζει την καθεμία πίσω στη θέση της.",
   "e.g. Prod web tier": "π.χ. Επίπεδο web παραγωγής",
   "Layout name": "Όνομα διάταξης",
   "Bring back into a tab": "Επαναφορά σε καρτέλα",

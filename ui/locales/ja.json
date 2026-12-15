@@ -661,7 +661,6 @@
   "No saved layouts yet. Put sessions in panes, then save them as one.": "保存済みのレイアウトはまだありません。セッションをペインに配置してから、ひとつにまとめて保存してください。",
   "Save the panes as a layout…": "ペインをレイアウトとして保存…",
   "Save layout": "レイアウトを保存",
-  "{n} sessions on screen, in this arrangement, with their panes, sizes and tab names. Opening the layout puts each back where it was.": "画面上の {n} 件のセッションを、ペイン、サイズ、タブ名を含むこの配置のまま保存します。レイアウトを開くと、それぞれ元の場所に戻ります。",
   "e.g. Prod web tier": "例: 本番 Web 層",
   "Layout name": "レイアウト名",
   "Bring back into a tab": "タブに戻す",

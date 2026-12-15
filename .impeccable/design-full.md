@@ -798,7 +798,11 @@ Quiet and exact: small, flat faces that brighten a step under the pointer.
   the tab is visible in a split, and full on the active one. A tab whose connection is gone draws
   it in `warn`. The tab's icon is in its kind hue, at half strength on a tab no pane shows, and the active tab's name is in
   `fg`, not heavier (the strip's widths don't change, so it doesn't shift); the title bar's field
-  names the focused tab at 500. A drag shows a 2px amber insertion bar. Tabs keep their width;
+  names the focused tab at 500. A drag shows a 2px amber insertion bar. A tab
+  group's header is a `--row`-high pill in the group's colour (13% fill, 55% hairline, its text held to
+  the theme's lightness as a marked name's), its tabs after it over a 2px line of that colour; folded, it
+  shows how many it holds. A tab held over another's middle, or over a header, lights it (21% fill, a
+  2px ring) with a label under it saying what letting go does. Tabs keep their width;
   more than fit scroll sideways (the wheel scrolls it), with no scrollbar. At an end with tabs past
   it, a flat chevron (`fg`, amber when pointed at) lies over the strip: the tabs are hidden under
   its 26px and fade in over the next 21px, and the chevron's button covers both, since what shows
