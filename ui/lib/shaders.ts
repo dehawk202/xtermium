@@ -10,6 +10,7 @@ import swarm from "../../assets/shaders/swarm.glsl?raw";
 import universe from "../../assets/shaders/universe.glsl?raw";
 import wind from "../../assets/shaders/wind.glsl?raw";
 import type { Background } from "./api";
+import { shadersIn } from "./backdrop";
 import { N_ } from "./i18n.svelte";
 
 /** Each one's name and source, in the order they're offered: ones that look alike stay apart. */
@@ -24,7 +25,10 @@ export const SHADERS: [string, string][] = [
   [N_("Wind"), wind],
 ];
 
-/** The source of the built-in shader a background is, if it is one. It's picked by name (a file's
- *  carries its ending, so it's never taken for one) and drawn from here rather than from the copy
- *  kept with the background, so it stays the one this version brings. */
-export const builtIn = (b: Background) => (b.kind === "shader" ? SHADERS.find(([name]) => name === b.name)?.[1] : undefined);
+/** Their names. */
+export const NAMES = SHADERS.map(([name]) => name);
+
+/** The sources of the built-in shaders a background is, none if it's something else. They're picked
+ *  by name and drawn from here rather than from the copy kept with the background (the first one's),
+ *  so they stay the ones this version brings. */
+export const builtIn = (b: Background) => shadersIn(b, NAMES).map((name) => SHADERS[NAMES.indexOf(name)][1]);

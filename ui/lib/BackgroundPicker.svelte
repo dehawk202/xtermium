@@ -1,15 +1,16 @@
 <script lang="ts">
   // Picks what's behind the window (Settings › Appearance), as rows of a `.form` grid: whose it is
-  // (every workspace's, or only the one in use), one of the built-in shaders, each shown running
-  // (shaders.ts), or a picture or a shader from a file or a link, how a picture fits, and how much
+  // (every workspace's, or only the one in use), one or several of the built-in shaders, each shown
+  // running (shaders.ts), or a picture or a shader from a file or a link, how a picture fits, and how much
   // of it shows. Shaders are compiled first: one that doesn't compile
   // isn't kept, and says why.
   import { _ } from "./i18n.svelte";
   import { invoke } from "@tauri-apps/api/core";
   import { FITS, type Background, type Settings } from "./api";
   import Icon from "./Icon.svelte";
+  import { shadersIn, toggled } from "./backdrop";
   import { fault, show } from "./shader";
-  import { SHADERS, builtIn } from "./shaders";
+  import { NAMES, SHADERS } from "./shaders";
   import { app, toast } from "./state.svelte";
   import { filled } from "./slider";
 
@@ -39,6 +40,8 @@
   let url = $state("");
   let busy = $state(false);
   let error = $state("");
+  /** The built-in shaders it is now. */
+  const on = $derived(shadersIn(b, NAMES));
 
   async function set(kind: "" | "image" | "shader", name: string, data: string) {
     error = "";
@@ -53,6 +56,18 @@
       error = String(e);
     }
   }
+
+  /** Adds a built-in shader to the ones shown, or takes it out. One at a time, so two quick clicks
+   *  both count. What's kept as the source is the first one's, for a version that knows no others. */
+  let turn = Promise.resolve();
+  const toggle = (one: string, src: string) =>
+    (turn = turn.then(async () => {
+      const name = toggled(b, NAMES, one);
+      const why = await fault(src);
+      if (why && !on.includes(one)) return void (error = _("The shader doesn't compile: {why}", { why }));
+      const first = SHADERS.find(([n]) => name.startsWith(n));
+      await (first ? set("shader", name, first[1]) : set("", "", ""));
+    }));
 
   /** The system's own file dialog (src/support.rs): the page's picker left shader files greyed
    *  out on some desktops. */
@@ -88,15 +103,15 @@
 <div class="col">
   <div class="row wrap" role="group" aria-label={_("Built-in shaders")}>
     {#each SHADERS as [name, src] (name)}
-      {@const on = !!builtIn(b) && b.name === name}
-      <button class="tile" class:selected={on} aria-pressed={on} disabled={busy} onclick={() => on || set("shader", name, src)}>
-        <canvas {@attach (el) => show(el, src, true)}></canvas>{_(name)}
+      <button class="tile" class:selected={on.includes(name)} aria-pressed={on.includes(name)} disabled={busy} onclick={() => toggle(name, src)}>
+        <canvas {@attach (el) => show(el, [src], true)}></canvas>{_(name)}
       </button>
     {/each}
   </div>
+  <span class="weak">{_("Pick one, or several to show them together.")}</span>
   <div class="row">
     <span class="grow name" class:weak={!b.kind} title={b.name}>
-      {b.kind === "shader" ? (b.name ? _("Shader: {name}", { name: builtIn(b) ? _(b.name) : b.name }) : _("Shader")) : b.kind ? (b.name ? _("Picture: {name}", { name: b.name }) : _("Picture")) : _("Nothing")}
+      {b.kind === "shader" ? (b.name ? _("Shader: {name}", { name: on.map((n) => _(n)).join(" + ") || b.name }) : _("Shader")) : b.kind ? (b.name ? _("Picture: {name}", { name: b.name }) : _("Picture")) : _("Nothing")}
     </span>
     <button disabled={busy} onclick={pickFile}><Icon name="upload" />{_("File…")}</button>
     {#if b.kind}<button onclick={() => set("", "", "")}><Icon name="trash" />{_("Remove")}</button>{/if}

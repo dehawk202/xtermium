@@ -148,6 +148,9 @@ wiki, https://github.com/xtermium/xtermium/wiki. This file is how it's built and
   picks one in Settings › Appearance.
   The shaders the app brings are `ui/lib/shaders.ts` and `assets/shaders`, all `#pragma xtermium(sharp)`
   (full resolution, 60 frames, coarser while the computer can't keep up; others get half of each).
+  Several of them can be on together: the background's `name` lists them (`Universe + Wind`,
+  `shadersIn` and `toggled` in `backdrop.ts`), its file holds the first one's source, and they're
+  blended by MAX (MIN on light), so they must stay light on black.
   Shaders run in `ui/lib/shader.ts`: one WebGL 2 context per window compiles each once, in the
   background, and draws one frame for every view showing it. Time a new one's first load: loops over
   arrays are written out by the Windows compiler at every call, so few calls and `vec4`s of four.

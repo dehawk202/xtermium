@@ -18,6 +18,19 @@ export function alphas(glass: number, show: number) {
   return { window: 1 - glass ** GROUND, chrome: behind ? 1 - behind ** (1 - GROUND) : 1, picture: show ** GROUND };
 }
 
+const AND = " + ";
+
+/** The built-in shaders a background is, by its name: one, or several shown together, in the order
+ *  they're offered in (`all`). Empty for anything else: a file's name carries its ending. */
+export const shadersIn = (b: Background, all: string[]) => (b.kind === "shader" ? all.filter((name) => b.name.split(AND).includes(name)) : []);
+
+/** The name of that background with the shader `one` added, or taken out when it's in. "" once
+ *  none is left. */
+export function toggled(b: Background, all: string[], one: string) {
+  const now = shadersIn(b, all);
+  return all.filter((name) => now.includes(name) !== (name === one)).join(AND);
+}
+
 /** The background a window shows while `workspace` (its id) is in use: the workspace's own when
  *  it has one, else every workspace's. `of` names whose it is, as `background_get` takes it. */
 export function backgroundOf(s: Settings, workspace: string): { of: string; b: Background } {

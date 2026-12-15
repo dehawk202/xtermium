@@ -124,7 +124,7 @@ export async function fault(src: string): Promise<string> {
   }
 }
 
-type View = { canvas: HTMLCanvasElement; ctx: CanvasRenderingContext2D; src: string; sharp: boolean; preview: boolean };
+type View = { canvas: HTMLCanvasElement; ctx: CanvasRenderingContext2D; srcs: string[]; sharp: boolean; preview: boolean };
 const views = new Set<View>();
 let fps = FPS;
 let raf = 0;
@@ -152,11 +152,13 @@ function size(list: View[]) {
   return { list, k, w: Math.ceil(cw * k), h: Math.ceil(ch * k) };
 }
 
-/** Shows shader `src` in `target` (a window's background) until the returned function runs. A
+/** Shows the shaders `srcs` in `target` (a window's background), one over the other, until the
+ *  returned function runs: at each pixel the brightest of them, on the light theme the darkest, so
+ *  several are no harder to read text on than one. They're light on black, as the built-in ones. A
  *  `preview` is the whole picture made small, not a part of the window's, and it keeps still when
  *  the system asks for less motion: nobody picked it yet. */
-export function show(target: HTMLCanvasElement, src: string, preview = false): () => void {
-  const view = { canvas: target, ctx: target.getContext("2d")!, src, sharp: !preview && SHARP.test(src), preview };
+export function show(target: HTMLCanvasElement, srcs: string[], preview = false): () => void {
+  const view = { canvas: target, ctx: target.getContext("2d")!, srcs, sharp: !preview && srcs.every((s) => SHARP.test(s)), preview };
   views.add(view);
   pace();
   raf ||= requestAnimationFrame(tick);
@@ -192,11 +194,11 @@ function tick(now: number) {
     if (quality > 0.4) [quality, wait] = [quality * 0.8, wait * 2];
     late = fine = 0;
   } else if (quality < 1 && fine > fps * wait) [quality, fine] = [Math.min(1, quality / 0.8), 0];
-  // Views on screen (hidden ones have no size), by shader; the previews apart.
+  // Views on screen (hidden ones have no size), by what they show; the previews apart.
   const by = new Map<string, View[]>();
   for (const v of views) {
     if (!v.canvas.clientWidth || !v.canvas.clientHeight) continue;
-    const key = (v.preview ? "preview " : "") + v.src;
+    const key = (v.preview ? "preview " : "") + v.srcs.join("\0");
     by.set(key, [...(by.get(key) ?? []), v]);
   }
   const g = by.size ? context() : null;
@@ -210,23 +212,28 @@ function tick(now: number) {
   const [cw, ch] = [Math.max(...all.map((s) => s.w)), Math.max(...all.map((s) => s.h))];
   if (canvas.width !== cw || canvas.height !== ch) [canvas.width, canvas.height] = [cw, ch];
   for (const { list, k, w, h } of all) {
-    const p = compiled(list[0].src);
-    if (!p || typeof p === "string") continue;
+    // All of them are asked for at once, so they compile side by side; the ones done are drawn.
+    const layers = list[0].srcs.map(compiled).filter((p) => typeof p === "object");
+    if (!layers.length) continue;
     const t = list[0].preview && lessMotion.matches ? 100 : ((now - start) / 1000) % AGE;
     g.viewport(0, 0, w, h);
-    g.useProgram(p.prog);
-    const u = p.at;
-    g.uniform3f(u.iResolution, w, h, 1);
-    for (const n of ["iTime", "time", "u_time"]) g.uniform1f(u[n], t);
-    g.uniform1f(u.iTimeDelta, dt);
-    g.uniform1f(u.xtermiumLight, light);
-    g.uniform1f(u.xtermiumPreview, +list[0].preview);
-    g.uniform1i(u.iFrame, frames);
-    g.uniform4f(u.iMouse, 0, 0, 0, 0);
-    g.uniform4f(u.iDate, d.getFullYear(), d.getMonth(), d.getDate(), d.getHours() * 3600 + d.getMinutes() * 60 + d.getSeconds());
-    for (const n of ["resolution", "u_resolution"]) g.uniform2f(u[n], w, h);
-    for (const n of ["mouse", "u_mouse"]) g.uniform2f(u[n], 0.5, 0.5);
-    g.drawArrays(g.TRIANGLES, 0, 3);
+    g.blendEquation(light ? g.MIN : g.MAX);
+    for (const [i, { prog, at: u }] of layers.entries()) {
+      if (i) g.enable(g.BLEND);
+      else g.disable(g.BLEND);
+      g.useProgram(prog);
+      g.uniform3f(u.iResolution, w, h, 1);
+      for (const n of ["iTime", "time", "u_time"]) g.uniform1f(u[n], t);
+      g.uniform1f(u.iTimeDelta, dt);
+      g.uniform1f(u.xtermiumLight, light);
+      g.uniform1f(u.xtermiumPreview, +list[0].preview);
+      g.uniform1i(u.iFrame, frames);
+      g.uniform4f(u.iMouse, 0, 0, 0, 0);
+      g.uniform4f(u.iDate, d.getFullYear(), d.getMonth(), d.getDate(), d.getHours() * 3600 + d.getMinutes() * 60 + d.getSeconds());
+      for (const n of ["resolution", "u_resolution"]) g.uniform2f(u[n], w, h);
+      for (const n of ["mouse", "u_mouse"]) g.uniform2f(u[n], 0.5, 0.5);
+      g.drawArrays(g.TRIANGLES, 0, 3);
+    }
     // Copied in the same frame: the drawing buffer is cleared once it's shown.
     for (const v of list) {
       const [sw, sh] = [Math.ceil(v.canvas.clientWidth * k), Math.ceil(v.canvas.clientHeight * k)];

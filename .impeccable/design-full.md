@@ -1009,7 +1009,7 @@ other person has selected is drawn row by row in their ring colour at 30%, under
 (`CoopSelections.svelte`); everyone selects on their own and sees all of it.
 
 ### Backgrounds
-One picture or GLSL shader behind the whole window: title bar, activity bar, sidebar, tab bar,
+One picture or GLSL shader, or several of the built-in shaders together, behind the whole window: title bar, activity bar, sidebar, tab bar,
 terminals and status bar alike, detached tab windows too. It is one fixed layer
 (`.window-backdrop`, z-index -1, mounted by `TitleBar.svelte`; `Backdrop.svelte` takes no props)
 and shows through the panels at the strength set (a range of 5–95% in steps of 5, 25% by
@@ -1021,7 +1021,8 @@ whole, tile at its size, or sit centred at its size (`FITS`). A shader always fi
 brings its own (`ui/lib/shaders.ts`, files in `assets/shaders`): black and white, the negative on
 light, always moving, drawn at full resolution and 60 frames a second, and calm enough for text at
 25%. The picker shows each one running on a tile of 144 by 89px over its name, `picked` when in
-use; the tiles keep still under reduced motion. The title
+use. Each tile turns its own on and off, and of several the brightest shows at each pixel (the
+darkest on light), so text reads as well over many as over one. The tiles keep still under reduced motion. The title
 bar's centre field is `rgba(var(--deep-rgb), var(--chrome-alpha))` in both themes, so it is
 see-through over a background like the panels.
 
