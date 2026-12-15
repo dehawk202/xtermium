@@ -6,12 +6,13 @@
   // shows its own when it has one (backdrop.ts `backgroundOf`).
   import { backgroundOf } from "./backdrop";
   import { show } from "./shader";
+  import { builtIn } from "./shaders";
   import { app, backdrop, loadBackdrop } from "./state.svelte";
 
   const mine = $derived(app.settings && backgroundOf(app.settings, app.store.id));
   $effect(() => void (mine && loadBackdrop(mine.of, mine.b)));
   const b = $derived(mine?.b);
-  const data = $derived(b?.kind ? backdrop.data : "");
+  const data = $derived(b?.kind ? (builtIn(b) ?? backdrop.data) : "");
   /** A picture's position, size and repeat for each way it fits (src/settings.rs `FITS`). */
   const FIT: Record<string, string> = {
     fill: "center / cover no-repeat",

@@ -1,13 +1,15 @@
 <script lang="ts">
   // Picks what's behind the window (Settings › Appearance), as rows of a `.form` grid: whose it is
-  // (every workspace's, or only the one in use), a picture or a shader from a file or a link, how
-  // a picture fits, and how much of it shows. Shaders are compiled first: one that doesn't compile
+  // (every workspace's, or only the one in use), one of the built-in shaders, each shown running
+  // (shaders.ts), or a picture or a shader from a file or a link, how a picture fits, and how much
+  // of it shows. Shaders are compiled first: one that doesn't compile
   // isn't kept, and says why.
   import { _ } from "./i18n.svelte";
   import { invoke } from "@tauri-apps/api/core";
   import { FITS, type Background, type Settings } from "./api";
   import Icon from "./Icon.svelte";
-  import { compile } from "./shader";
+  import { fault, show } from "./shader";
+  import { SHADERS, builtIn } from "./shaders";
   import { app, toast } from "./state.svelte";
   import { filled } from "./slider";
 
@@ -41,8 +43,8 @@
   async function set(kind: "" | "image" | "shader", name: string, data: string) {
     error = "";
     if (kind === "shader") {
-      const made = compile(data);
-      if (typeof made === "string") return void (error = _("The shader doesn't compile: {why}", { why: made }));
+      const why = await fault(data);
+      if (why) return void (error = _("The shader doesn't compile: {why}", { why }));
     }
     try {
       app.settings = await invoke<Settings>("background_set", { workspace: of, kind, name, data });
@@ -82,11 +84,19 @@
   <button class:selected={!own} aria-pressed={!own} onclick={() => (own = false)}>{_("Every workspace")}</button>
   <button class:selected={own} aria-pressed={own} onclick={() => (own = true)} title={_("Only {name} shows it, instead of every workspace's", { name: app.workspace || _("Default") })}>{_("This workspace")}</button>
 </div>
-<span>{_("Behind the window")}</span>
+<span class="top">{_("Behind the window")}</span>
 <div class="col">
+  <div class="row wrap" role="group" aria-label={_("Built-in shaders")}>
+    {#each SHADERS as [name, src] (name)}
+      {@const on = !!builtIn(b) && b.name === name}
+      <button class="tile" class:selected={on} aria-pressed={on} disabled={busy} onclick={() => on || set("shader", name, src)}>
+        <canvas {@attach (el) => show(el, src, true)}></canvas>{_(name)}
+      </button>
+    {/each}
+  </div>
   <div class="row">
     <span class="grow name" class:weak={!b.kind} title={b.name}>
-      {b.kind === "shader" ? (b.name ? _("Shader: {name}", { name: b.name }) : _("Shader")) : b.kind ? (b.name ? _("Picture: {name}", { name: b.name }) : _("Picture")) : _("Nothing")}
+      {b.kind === "shader" ? (b.name ? _("Shader: {name}", { name: builtIn(b) ? _(b.name) : b.name }) : _("Shader")) : b.kind ? (b.name ? _("Picture: {name}", { name: b.name }) : _("Picture")) : _("Nothing")}
     </span>
     <button disabled={busy} onclick={pickFile}><Icon name="upload" />{_("File…")}</button>
     {#if b.kind}<button onclick={() => set("", "", "")}><Icon name="trash" />{_("Remove")}</button>{/if}
@@ -116,12 +126,29 @@
     flex-direction: column;
     gap: 8px;
   }
+  /* beside the first of several rows, not halfway down them */
+  span.top {
+    align-self: start;
+    line-height: var(--control);
+  }
   /* as Settings' own reset buttons (`back`) */
   .back {
     margin-block: calc((var(--row) - var(--control)) / 2);
   }
   .back.same {
     visibility: hidden;
+  }
+  /* a built-in shader: its picture, running, over its name */
+  .tile {
+    --pad: 2px;
+    flex-direction: column;
+    gap: 3px;
+    padding: var(--pad) var(--pad) 3px;
+  }
+  .tile canvas {
+    width: 144px;
+    height: 89px;
+    border-radius: calc(var(--r-control) - var(--pad));
   }
   .name {
     min-width: 0;

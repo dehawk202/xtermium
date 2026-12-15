@@ -1017,7 +1017,11 @@ default, with a reset button as other sliders have; `BackgroundPicker.svelte`, i
 Appearance). It is every workspace's, or a workspace's own while you're in it (`backgroundOf` in
 `ui/lib/backdrop.ts`). A flat button under the pointer is the `raised` or `hover` tint, as on a
 Transparent window. A picture fills the window by default, cut to fit; it can also stretch, fit
-whole, tile at its size, or sit centred at its size (`FITS`). A shader always fills. The title
+whole, tile at its size, or sit centred at its size (`FITS`). A shader always fills. The app
+brings its own (`ui/lib/shaders.ts`, files in `assets/shaders`): black and white, the negative on
+light, always moving, drawn at full resolution and 60 frames a second, and calm enough for text at
+25%. The picker shows each one running on a tile of 144 by 89px over its name, `picked` when in
+use; the tiles keep still under reduced motion. The title
 bar's centre field is `rgba(var(--deep-rgb), var(--chrome-alpha))` in both themes, so it is
 see-through over a background like the panels.
 
