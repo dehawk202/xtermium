@@ -155,7 +155,7 @@ impl Store {
                     }
                     h.clone()
                 }
-                Kind::Agent { tool, args, dir, mode, effort, model, mcp_off, skills_off, env, resume, .. } => {
+                Kind::Agent { tool, args, dir, mode, effort, model, mcp_off, skills_off, mcp_known, skills_known, env, resume, .. } => {
                     resume.clear(); // a saved session always starts a new conversation
                     if crate::config::AGENTS_GONE.contains(&tool.as_str()) {
                         *args = gone_command(tool, args, mode, model);
@@ -176,9 +176,9 @@ impl Store {
                     (*args, *model) = (text(args), text(model));
                     dir.clean();
                     *env = lines(env).chars().take(4096).collect();
-                    for off in [mcp_off, skills_off] {
+                    for off in [Some(mcp_off), Some(skills_off), mcp_known.as_mut(), skills_known.as_mut()].into_iter().flatten() {
                         let mut seen = std::collections::HashSet::new();
-                        *off = off.iter().map(|n| text(n).chars().take(128).collect::<String>()).filter(|n| !n.is_empty() && seen.insert(n.clone())).take(100).collect();
+                        *off = off.iter().map(|n| text(n).chars().take(128).collect::<String>()).filter(|n| !n.is_empty() && seen.insert(n.clone())).take(1000).collect();
                     }
                     tool.clone()
                 }

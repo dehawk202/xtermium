@@ -1,6 +1,7 @@
 <script lang="ts">
   // Saved commands: run one in the focused terminal (and every ticked tab with broadcast on),
   // add, edit, delete. They live with the sessions, so sync carries them.
+  import { untrack } from "svelte";
   import { _ } from "./i18n.svelte";
   import { placeholders, score } from "./actions";
   import type { Snippet } from "./api";
@@ -13,17 +14,22 @@
     broadcast,
     onrun,
     onclose,
+    start = null,
   }: {
     /** The tab a snippet would run in; "" when no terminal is focused. */
     target: string;
     broadcast: boolean;
     onrun: (s: Snippet) => void;
     onclose: () => void;
+    /** The snippet whose form is open at first. */
+    start?: number | null;
   } = $props();
 
   let filter = $state("");
   /** The snippet being edited: its index, or null for a new one. */
-  let editing = $state<{ index: number | null; s: Snippet } | null>(null);
+  let editing = $state<{ index: number | null; s: Snippet } | null>(
+    untrack(() => (start !== null && app.store.snippet[start] ? { index: start, s: $state.snapshot(app.store.snippet[start]) } : null)),
+  );
 
   const shown = $derived(
     app.store.snippet

@@ -572,6 +572,22 @@
     e.preventDefault();
   }
 
+  let search = $state<HTMLInputElement>();
+  /** With the keyboard anywhere in the list, as after a click on a row, typing narrows it: the field
+   *  takes the keyboard before the character lands, so it's typed there. */
+  function type(e: KeyboardEvent) {
+    const altGr = e.getModifierState("AltGraph");
+    if (!search || e.isComposing || e.key.length !== 1 || ((e.ctrlKey || e.altKey || e.metaKey) && !altGr)) return;
+    // Space presses the row or button that has the keyboard.
+    if (e.key === " " || (e.target as HTMLElement).closest("input")) return;
+    search.focus();
+    search.select();
+  }
+  const listen = (el: HTMLElement) => {
+    el.addEventListener("keydown", type);
+    return () => el.removeEventListener("keydown", type);
+  };
+
   // New rows are shown: every folder above them opens, then the first scrolls into view.
   $effect(() => {
     if (!arrived.length) return;
@@ -660,7 +676,7 @@
   {#each n.items as i (i)}{@render row(i)}{/each}
 {/snippet}
 
-<nav style:--t-side="{app.settings?.sidebar_font_size ?? 13}px">
+<nav class="sessions" style:--t-side="{app.settings?.sidebar_font_size ?? 13}px" {@attach (el) => listen(el)}>
   <!-- The head: a field that narrows the tree as you type, and the order's menu at its end. It
        comes with the first session or folder: the empty sidebar says what goes here instead. -->
   {#if app.store.session.length || app.store.folder.length}
@@ -669,6 +685,7 @@
         <Icon name="search" size={15} />
         <input
           type="search"
+          bind:this={search}
           bind:value={query}
           placeholder={_("Search sessions")}
           aria-label={_("Search sessions")}

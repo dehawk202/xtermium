@@ -474,14 +474,20 @@ pub enum Kind {
         /// The model, as the tool names it; "" leaves its default.
         #[serde(default)]
         model: String,
-        /// MCP servers turned off for this session, by name (`agent_mcp::turn_off`); any other,
-        /// a new one too, stays on.
+        /// MCP servers turned off for this session, by name (`agent_mcp::turn_off`).
         #[serde(default)]
         mcp_off: Vec<String>,
         /// Skills turned off for this session, by name (`agent_mcp::turn_off`): the agent isn't
-        /// told of them, which saves tokens; any other, a new one too, stays on.
+        /// told of them, which saves tokens.
         #[serde(default)]
         skills_off: Vec<String>,
+        /// The servers and the skills there were when the person last chose among them: one the
+        /// tool learned of since stays off until they tick it (`agent_mcp::unseen`). None in a
+        /// session from before this was kept, until the UI fills it in (App.svelte `knowAgents`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mcp_known: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        skills_known: Option<Vec<String>>,
         /// Environment variables for the tool, one `NAME=value` a line (`Kind::agent_env`); they
         /// go over the ones xtermium sets, so a session can point a tool at another key or host.
         #[serde(default)]

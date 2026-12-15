@@ -6,7 +6,7 @@
   import { listen } from "@tauri-apps/api/event";
   import { getCurrentWebview } from "@tauri-apps/api/webview";
   import { bindings, cell, chord, DIRECTIONS, EDGES, even, fill as fillIn, follow, MOVES, neighbour, nudge, resize as resized, placeholders, tile, tileRows, zoomed, type Filter, type Sizes } from "./lib/actions";
-  import { AGENT_DOES, broadcasts, COLORS, isDesktop, joinsBroadcast, newSession, openUrl, seeThrough, type AgentAnswer, type AgentQuestion, type CoopRemote, type Meta, type SavedLayout, type Session, type Snippet, type Update } from "./lib/api";
+  import { AGENT_DOES, broadcasts, COLORS, here, isDesktop, joinsBroadcast, MCP_TOOLS, newSession, openUrl, seeThrough, SKILL_TOOLS, type AgentAnswer, type AgentQuestion, type CoopRemote, type Meta, type SavedLayout, type Session, type Snippet, type Update } from "./lib/api";
   import Guide, { guideRows, type Step } from "./lib/Guide.svelte";
   import Logo from "./lib/Logo.svelte";
   import Account from "./lib/Account.svelte";
@@ -100,6 +100,9 @@
   let broadcasting = $state(false);
   let showFiles = $state(false);
   let showTunnels = $state(false);
+  /** The tunnel, or snippet, whose form its dialog opens on (the palette's Edit); null for the list. */
+  let editTunnel = $state<number | null>(null);
+  let editSnippet = $state<number | null>(null);
   let showImport = $state(false);
   let showExport = $state(false);
   let showPalette = $state(false);
@@ -250,8 +253,57 @@
     const share = !!from?.id && !!app.coop.ring?.owner && !standingBy() && app.coop.shared.includes(from.id);
     tabs.push({ key, session, id: 0, title: session.name, alive: true, broadcast: true, workspace: app.store.id, share });
     toPane(key);
+    if (session.kind.type === "agent") sayUnseen(session);
     return key;
   }
+
+  /** An agent tab opened without servers or skills its tool learned of lately (they stay off until
+   *  ticked): says which, with a way to choose. */
+  async function sayUnseen(session: Session) {
+    const k = session.kind as Session["kind"] & { type: "agent" };
+    if (!k.mcp_known && !k.skills_known) return;
+    const names = await invoke<string[]>("agent_unseen", { tool: k.tool, dir: here(k.dir), servers: k.mcp_known, skills: k.skills_known });
+    const now = names.filter((n) => !k.mcp_off.includes(n) && !k.skills_off.includes(n));
+    if (!now.length) return;
+    const some = now.slice(0, 3).join(", ") + (now.length > 3 ? ` +${now.length - 3}` : "");
+    toast(_("New and off in {name}: {list}", { name: session.name, list: some }), {
+      label: _("Choose"),
+      run: () => {
+        const i = app.store.session.findIndex((s) => s.id === session.id);
+        if (i >= 0) editor = { session: app.store.session[i], index: i };
+      },
+    });
+  }
+
+  /** Agent sessions from before new servers and skills stayed off: what their tools have today is
+   *  what they know, so nothing on today goes off, and what comes later does. */
+  async function knowAgents() {
+    const id = app.store.id;
+    const agent = (s: Session) => (s.kind.type === "agent" ? s.kind : null);
+    const asked = new Map<string, Promise<string[]>>();
+    const ask = (cmd: string, tool: string, dir: string) => {
+      const key = JSON.stringify([cmd, tool, dir]);
+      if (!asked.has(key)) asked.set(key, invoke<string[]>(cmd, { tool, dir }));
+      return asked.get(key)!;
+    };
+    let changed = false;
+    for (const sid of app.store.session.filter((s) => agent(s)).map((s) => s.id)) {
+      const find = () => (app.store.id === id ? app.store.session.map((s) => (s.id === sid ? agent(s) : null)).find(Boolean) : null);
+      const k = find();
+      if (!k) continue;
+      const servers = !k.mcp_known && MCP_TOOLS.includes(k.tool) ? await ask("agent_mcp_servers", k.tool, here(k.dir)) : null;
+      const skills = !k.skills_known && SKILL_TOOLS.includes(k.tool) ? await ask("agent_skills", k.tool, here(k.dir)) : null;
+      // The store may have been changed or switched meanwhile.
+      const now = find();
+      if (now && servers && !now.mcp_known) [now.mcp_known, changed] = [servers, true];
+      if (now && skills && !now.skills_known) [now.skills_known, changed] = [skills, true];
+    }
+    if (changed && app.store.id === id) saveStore();
+  }
+  $effect(() => {
+    void app.store.id;
+    if (ready) untrack(() => knowAgents().catch((e) => console.error(e)));
+  });
 
   // ---- Terminal Co-op (Coop.svelte): a tab for every tab the ring shares with you, opened and closed
   // as the `coop` event's list changes ----
@@ -375,8 +427,8 @@
     if (e.isComposing || IGNORED.has(e.key)) return;
     if (strip.length || app.settings?.quick_shell === false || document.querySelector(".backdrop, .menu")) return;
     const el = e.target as HTMLElement;
-    // A field takes its own typing.
-    if (el.closest?.("input, textarea, select, [contenteditable]")) return;
+    // A field takes its own typing, and the session list's goes to its search (Sidebar.svelte).
+    if (el.closest?.("input, textarea, select, [contenteditable], .sessions")) return;
     const altGr = e.getModifierState("AltGraph") || (e.ctrlKey && e.altKey && e.key.length === 1);
     const chord = (e.ctrlKey || e.altKey || e.metaKey) && !altGr;
     if (e.key.length === 1 && !chord) {
@@ -2273,7 +2325,7 @@
     </div>
   {/if}
   {#if editor}<SessionEditor session={editor.session} index={editor.index} onclose={() => (editor = null)} onconnect={open} onadded={added} />{/if}
-  {#if showTunnels}<Tunnels onclose={() => (showTunnels = false)} />{/if}
+  {#if showTunnels}<Tunnels start={editTunnel} onclose={() => ([showTunnels, editTunnel] = [false, null])} />{/if}
   {#if app.showSettings}<Settings onclose={() => (app.showSettings = false)} onrun={runInShell} />{/if}
   {#if customCss}
     <Modal title={_("custom.css changed")} width={377} onclose={() => keepCustomCss(false)}>
@@ -2325,6 +2377,8 @@
       onaction={run}
       onsnippet={runSnippet}
       onlayout={openLayout}
+      ontunneledit={(i) => ([editTunnel, showTunnels] = [i, true])}
+      onsnippetedit={(i) => ([editSnippet, showSnippets] = [i, true])}
       onopen={open}
       onshow={show}
       onclose={() => {
@@ -2356,7 +2410,7 @@
     </div>
   {/if}
   {#if showSnippets}
-    <Snippets target={snippetTarget ? titleOf(snippetTarget) : ""} broadcast={broadcasting} onrun={(s) => runSnippet(s)} onclose={() => ((showSnippets = false), refocus())} />
+    <Snippets start={editSnippet} target={snippetTarget ? titleOf(snippetTarget) : ""} broadcast={broadcasting} onrun={(s) => runSnippet(s)} onclose={() => (([showSnippets, editSnippet] = [false, null]), refocus())} />
   {/if}
   {#if app.signIn}<SignIn />{/if}
   {#if app.showCredentials}<Credentials onclose={() => (app.showCredentials = false)} />{/if}
@@ -2469,8 +2523,8 @@
             <span>{_("Type a command, a session, or user@host to connect")}</span>
           {/if}
         </button>
-        <button class="flat icon-only workspace" class:on={!!workspaceMenu} tabindex="-1" aria-haspopup="dialog" aria-expanded={!!workspaceMenu} title={ws} aria-label={ws} onclick={toggleWorkspaces}>
-          <Icon name="chevron-down" size={18} />
+        <button class="flat workspace" class:on={!!workspaceMenu} tabindex="-1" aria-haspopup="dialog" aria-expanded={!!workspaceMenu} title={ws} aria-label={ws} onclick={toggleWorkspaces}>
+          <span class="ws-name">{app.workspace || _("Default")}</span><Icon name="chevron-down" size={18} />
         </button>
       </div>
     </div>
@@ -2773,16 +2827,27 @@
   .where .name + span {
     margin-inline-start: 3px;
   }
-  /* the workspace's menu, at the field's end behind a line */
+  /* the workspace in use and its menu, at the field's end behind a line; a long name gives way */
   .workspace {
     flex: none;
-    width: var(--control);
+    max-width: 144px;
     min-height: 0;
-    padding: 0;
+    gap: 3px;
+    padding: 0 3px 0 8px;
+    color: inherit;
     border: 0;
     border-inline-start: 1px solid var(--line);
     border-radius: 0;
     justify-content: center;
+  }
+  .ws-name {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  :global([dir="rtl"]) .workspace {
+    padding: 0 8px 0 3px;
   }
   /* The workspace in use wears its colour here (the picker sets it): the field's edge, a faint
      wash and its arrow, so two workspaces aren't taken for each other at a glance. */

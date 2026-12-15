@@ -935,7 +935,7 @@ Quiet and exact: small, flat faces that brighten a step under the pointer.
 - **Tooltip (`.tooltip`, `ui/lib/tooltip.ts`):** a tool button's title in the app's own panel at
   `--float-alpha`, hairline, 5px corners, `3px 8px`, label size on golden lines, Menu shadow, at most 377px
   wide; its shortcut follows in a `kbd` in `weak`. It hangs under what it explains (above when
-  there is no room) and takes no pointer. It shows once the pointer has rested there for 2.5s,
+  there is no room) and takes no pointer. It shows once the pointer has rested there for 1.5s,
   each one anew.
 - **Quota bar (`Quota.svelte`):** sync storage used, in the account menu and Settings › Account and sync. A
   3px track in `line` with 2px corners, filled in amber; the fill turns `warn` when nearly full

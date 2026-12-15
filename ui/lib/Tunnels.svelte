@@ -1,6 +1,6 @@
 <script lang="ts">
   import { _, N_ } from "./i18n.svelte";
-  import { onDestroy } from "svelte";
+  import { onDestroy, untrack } from "svelte";
   import { invoke } from "@tauri-apps/api/core";
   import { newEndpoint, type Tunnel, type TunnelKind, type TunnelStats } from "./api";
   import Endpoint from "./Endpoint.svelte";
@@ -9,7 +9,8 @@
   import Modal from "./Modal.svelte";
   import { app, saveStore, toast } from "./state.svelte";
 
-  let { onclose }: { onclose: () => void } = $props();
+  /** `start`: the tunnel whose form is open at first. */
+  let { onclose, start: first = null }: { onclose: () => void; start?: number | null } = $props();
 
   let stats = $state<Record<string, TunnelStats>>({});
   let error = $state("");
@@ -65,6 +66,8 @@
     error = "";
     [draft, editing, formOpen] = [$state.snapshot(t), i, true];
   }
+
+  untrack(() => first !== null && app.store.tunnel[first] && edit(first));
 
   function cancelEdit() {
     [draft, editing] = [blank(), null];

@@ -192,7 +192,7 @@ function walk(t: string, word: string, start: number): number {
 }
 
 /** The command palette's filters: what its query searches when one is picked. */
-export type Filter = "sessions" | "snippets" | "hosts";
+export type Filter = "sessions" | "snippets" | "tunnels" | "workspaces" | "hosts";
 
 /** The palette's hits for `q`, best first: every item without a filter; with one, only the items
  *  in it. Hosts are searched by address alone (the hint), so "10.0" doesn't also find a name.
