@@ -24,9 +24,9 @@ colors:
   window: "#0b0b0d"
   deep: "#08080a"
   bg: "#0b0b0d"
-  panel: "#111114"
-  raised: "#1d1d22"
-  hover: "#26262c"
+  panel: "#0b0b0d"
+  raised: "#17171b"
+  hover: "#202025"
   line: "#2c2c33"
   field-line: "#2c2c33"
   fg: "#e6e6e1"
@@ -249,8 +249,8 @@ components:
 
 xtermium is a rack of live connections, in the brand's world: the operator's terminal of the
 website (xtermium.com) and the brand kit, carried into the app. The chrome is the website's
-near-black ground and surfaces, neutral and a hair apart, getting lighter the nearer they sit to
-the hand. Each kind of connection has its own hue, the way cables on a patch panel are
+near-black ground, one colour throughout and set apart by hairlines; only what the hand acts on steps
+off it. Each kind of connection has its own hue, the way cables on a patch panel are
 colour-coded: SSH is cobalt, RDP violet, serial chartreuse. One phosphor amber accent marks where
 you are and what you picked. Nothing else is coloured, so a glance at the rack tells you which
 kind of session each row and tab is, and a glance at the amber tells you where the keyboard is.
@@ -377,7 +377,9 @@ From the back of the window to the hand, the website's near-black, with no blue 
   sidebar's panel, so the sessions and the work read as one.
 - **Surface** (`panel`): the tab strip, the file panel, the status bar, and every
   floating layer (menus, dialogs, palette, toasts at 98% opacity, solid with the Transparent effect
-  on).
+  on). It is the ground's own colour, near-black or white, told apart by hairlines: a grey step
+  here read as a leftover of another theme. On dark, over a shader, the ground looks darker the stronger the shader is, and
+  `deep`, `bg` and `panel` go along (`--ground`, `data-shader` in `ui/app.css`).
 - **Raised** (`raised`): button faces, menu-item hover, the current Settings page, scrollbar
   thumbs.
 - **Lit** (`hover`): a button under the pointer.
@@ -402,10 +404,10 @@ The light theme (`:root[data-theme="light"]` in `ui/app.css`) redefines every to
 the same roles, in neutral greys with no blue tint and text in the brand's charcoal `#141414`. It
 draws the same elements as dark, in other colours (one exception: links, under Buttons). It
 reads like a light desktop app: a white ground (`window` `#ffffff`, as white as where the work and
-the fields are, `bg`, `deep`) with near-white panels (`#f7f7f8`), `raised` `#ececef`,
-`hover` `#e2e2e6`, hairlines `#b4b4bb` (dark enough to set the panels apart on white), soft two-layer shadows and a light scrim. A field's edge is
-its own token, `field-line` (`line` on dark): `#8e8e94` on light, 3.0:1 on `panel`, since a white
-field on a near-white panel has nothing else to show where it is. It is neutral first: what the
+the fields are, `bg`, `deep`) with panels of the same white (`#ffffff`), `raised` `#f0f0f3`,
+`hover` `#e6e6ea`, hairlines `#b4b4bb` (dark enough to set the panels apart on white), soft two-layer shadows and a light scrim. A field's edge is
+its own token, `field-line` (`line` on dark): `#8e8e94` on light, 3.3:1 on `panel`, since a white
+field on a white panel has nothing else to show where it is. It is neutral first: what the
 accent says as text or a line (links, focus, a field's border, a tag's or a picked option's text) is
 said in ink, `gold` `#141414`, with links underlined. The dark theme's amber `#ffb000` stays only
 where it reads: as a fill under ink (`gold-fill`, 9.4:1), as a 22% wash behind ink (tags, picked
@@ -464,7 +466,7 @@ theme's colour and its text would stand on the wrong ground, so a picture hardly
 is over another: 0.98, and solid while the window is see-through, since on the glass even 2% lets
 the screen behind a dialog show through its text. The lock screen stays solid: it hides what's behind it. `--solid` (1, or 0 with
 the Transparent effect) switches off a detached window's own fill so the pane
-shows through; the active tab's tile is `raised`, a wash there. The title bar and the activity bar have only the ground under them, so a dark desktop
+shows through. The title bar and the activity bar have only the ground under them, so a dark desktop
 turns them grey on light: there the title bar's icons (`--bar-ink`) go from `weak` to ink while
 `--solid` is 0, and the palette field is a second layer at `--chrome-alpha`, as a panel is,
 instead of a solid slab on it. While the window is see-through (`data-see-through` on
@@ -474,7 +476,7 @@ used `raised`, as over a remote desktop, takes the float fill instead). Text tak
 it holds 4.5:1 at the lowest opacity (0.8) over the worst desktop: `weak` `#c4c4cc` on dark (over
 white), and on light (over black) `weak` `#38383e`, `fg` black, hairlines `#85858d`.
 Two exceptions, named: the scrim behind a dialog (`--scrim`) and the palette
-(`--scrim-soft`) is the dark ground at 0.4 and 0.32 (black at 0.18 and 0.12 on light), and the RDP view's bars over
+(`--scrim-soft`) is the dark ground at 0.65 and 0.5 (black at 0.18 and 0.12 on light), and the RDP view's bars over
 the picture use fixed dark greys (`#0c0c0c`, `rgb(12 12 12 / 0.75)`), because they sit on the
 remote desktop's black, not on chrome.
 
@@ -681,8 +683,9 @@ as they stand from each other.
 
 ## Elevation & Depth
 
-Depth is tonal first. The window is the darkest tone and each layer nearer the hand is a step
-lighter (window → bg → panel → raised → hover). Text fields are set *into* the surface as darker
+Depth is tonal first, in few steps. The window, the work, the panels and what floats over them share
+one ground, near-black or white, and what the hand acts on is a step off it (ground → raised →
+hover). Text fields are set *into* the surface as darker
 wells (`deep`). Resting panels have a 1px hairline and no shadow. Shadows are reserved for
 layers that float above the work and close again, and they are soft and dark, never coloured.
 Hairline edges inside chrome (the tab strip's bottom, the current Settings page's amber edge,
@@ -697,8 +700,8 @@ Three tokens on `:root` in `ui/app.css`, from lowest to highest:
   and toasts.
 - **Dialog** (`--shadow-dialog`: `0 8px 28px rgba(0, 0, 0, 0.4)`): modal dialogs and the command
   palette.
-- **Scrim** (`--scrim`: `rgba(5, 5, 6, 0.4)`, the dark ground) behind a dialog; `--scrim-soft`
-  (`0.32`) behind the palette.
+- **Scrim** (`--scrim`: `rgba(5, 5, 6, 0.65)`, the dark ground) behind a dialog; `--scrim-soft`
+  (`0.5`) behind the palette.
 
 The light theme redefines all four lighter, each with a 1px ring so the edge holds on white:
 `0 0 0 1px rgba(0, 0, 0, 0.05), 0 4px 12px rgba(0, 0, 0, 0.1)` (float),
@@ -791,9 +794,9 @@ Quiet and exact: small, flat faces that brighten a step under the pointer.
 
 ### Navigation
 - **Tab strip:** a 34px panel bar. Tabs are flat, split by hairlines, `weak` when idle. The
-  active tab is the one lit tile: a `raised` ground (on light, where `raised` is darker than the
-  strip, the white of `bg`) and a 2px amber line under it, the accent the focused pane's ring
-  wears, so one look finds where the keyboard is. A 2px
+  active tab keeps the strip's ground and has a 2px amber line under
+  it, the accent the focused pane's ring wears, and its name in `fg`, so one look finds where the
+  keyboard is. A 2px
   connector sits on top of each tab, in its mark (the tab's own, else its session's or folder's)
   or else its kind hue: drawn dim (30%) on every tab, whether it is connected or idle, at 50% when
   the tab is visible in a split, and full on the active one. A tab whose connection is gone draws
@@ -891,7 +894,7 @@ Quiet and exact: small, flat faces that brighten a step under the pointer.
 
 ### Dialogs and the Command Palette
 - **Dialog:** a panel at `--float-alpha` with 8px corners, a hairline header (`8px 8px 8px 13px`), and a 13px
-  body with 8px between blocks; Dialog shadow over a 40% scrim. It holds the keyboard: Tab stays
+  body with 8px between blocks; Dialog shadow over a 65% scrim. It holds the keyboard: Tab stays
   inside and Escape closes the top one. Widths: 377 / 610 / 987. A dialog whose body can run
   long puts its buttons in `foot`, a fixed footer under a hairline (`8px 13px`), so Save never
   scrolls out of reach. A dialog whose fields come and go while it's used (the session editor)

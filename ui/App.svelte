@@ -3238,18 +3238,12 @@
   .tab.visible {
     color: var(--fg);
   }
-  /* The focused tab is the one lit tile of the strip: a raised ground, its name in `fg`, and the
-     accent's line under it, the colour the focused pane's ring wears. The others step back, their
-     icons dimmed too, so one look finds where the keyboard is. */
+  /* The focused tab wears the accent's line under it, the colour of the focused pane's ring, and its
+     name in `fg`, on the same ground as the rest of the strip. The others step back, their icons
+     dimmed too, so one look finds where the keyboard is. */
   .tab.active {
-    background: var(--raised);
     color: var(--fg);
     box-shadow: inset 0 -2px var(--gold-fill);
-  }
-  /* On light `raised` is a grey darker than the strip, which would put the lit tile out: it takes
-     the white of the work under it. (`:where` adds no weight, so a tab held over it still shows.) */
-  :global(:where(:root[data-theme="light"])) .tab.active {
-    background: rgb(var(--bg-rgb));
   }
   .tab:not(.visible) .label :global(.icon) {
     opacity: var(--dim);
