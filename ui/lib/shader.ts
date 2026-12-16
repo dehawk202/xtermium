@@ -7,7 +7,7 @@
 // light asks for every pixel and 60 frames with a line `#pragma xtermium(sharp)`, which other
 // GLSL compilers pass over.
 import { _ } from "./i18n.svelte";
-import { hear, push, sound } from "./sound";
+import { hear, push, sound } from "./sound.svelte";
 
 const SCALE = 0.5;
 const FPS = 30;
@@ -126,7 +126,7 @@ export async function fault(src: string): Promise<string> {
   }
 }
 
-type View = { canvas: HTMLCanvasElement; ctx: CanvasRenderingContext2D; srcs: string[]; sharp: boolean; preview: boolean };
+type View = { canvas: HTMLCanvasElement; ctx: CanvasRenderingContext2D; srcs: string[]; sharp: boolean; preview: false | (() => boolean); at: number; drawn: string };
 const views = new Set<View>();
 let fps = FPS;
 let raf = 0;
@@ -157,10 +157,10 @@ function size(list: View[]) {
 /** Shows the shaders `srcs` in `target` (a window's background), one over the other, until the
  *  returned function runs: at each pixel the brightest of them, on the light theme the darkest, so
  *  several are no harder to read text on than one. They're light on black, as the built-in ones. A
- *  `preview` is the whole picture made small, not a part of the window's, and it keeps still when
- *  the system asks for less motion: nobody picked it yet. */
-export function show(target: HTMLCanvasElement, srcs: string[], preview = false): () => void {
-  const view = { canvas: target, ctx: target.getContext("2d")!, srcs, sharp: !preview && srcs.every((s) => SHARP.test(s)), preview };
+ *  `preview` is the whole picture made small, not a part of the window's. It moves only while what
+ *  it's given says so, and never when the system asks for less motion: nobody picked it yet. */
+export function show(target: HTMLCanvasElement, srcs: string[], preview: View["preview"] = false): () => void {
+  const view = { canvas: target, ctx: target.getContext("2d")!, srcs, sharp: !preview && srcs.every((s) => SHARP.test(s)), preview, at: 100, drawn: "" };
   views.add(view);
   pace();
   raf ||= requestAnimationFrame(tick);
@@ -172,6 +172,9 @@ export function show(target: HTMLCanvasElement, srcs: string[], preview = false)
     raf = 0;
   };
 }
+
+/** What a preview's picture depends on. */
+const still = (v: View) => `${v.at} ${v.canvas.clientWidth} ${v.canvas.clientHeight} ${devicePixelRatio} ${document.documentElement.dataset.theme}`;
 
 /** As fast as the fastest shader on show asks. */
 function pace() {
@@ -201,6 +204,9 @@ function tick(now: number) {
   const by = new Map<string, View[]>();
   for (const v of views) {
     if (!v.canvas.clientWidth || !v.canvas.clientHeight) continue;
+    if (v.preview && !lessMotion.matches && v.preview()) v.at += dt;
+    // A still one is drawn once, and again when its size or the theme changes.
+    if (v.preview && v.drawn === still(v)) continue;
     const key = (v.preview ? "preview " : "") + v.srcs.join("\0");
     by.set(key, [...(by.get(key) ?? []), v]);
   }
@@ -224,7 +230,7 @@ function tick(now: number) {
     g.viewport(0, 0, w, h);
     g.blendEquation(light ? g.MIN : g.MAX);
     for (const [i, { prog, at: u, ahead }] of layers.entries()) {
-      const t = list[0].preview && lessMotion.matches ? 100 : ((now - start) / 1000 + ahead) % AGE;
+      const t = list[0].preview ? list[0].at : ((now - start) / 1000 + ahead) % AGE;
       if (i) g.enable(g.BLEND);
       else g.disable(g.BLEND);
       g.useProgram(prog);
@@ -232,7 +238,7 @@ function tick(now: number) {
       for (const n of ["iTime", "time", "u_time"]) g.uniform1f(u[n], t);
       g.uniform1f(u.iTimeDelta, dt);
       g.uniform1f(u.xtermiumLight, light);
-      g.uniform1f(u.xtermiumPreview, +list[0].preview);
+      g.uniform1f(u.xtermiumPreview, +!!list[0].preview);
       g.uniform1f(u.xtermiumZoom, list[0].preview ? 1 : sound.zoom);
       g.uniform1f(u.xtermiumGlow, list[0].preview ? 1 : sound.glow);
       g.uniform1i(u.iFrame, frames);
@@ -249,6 +255,7 @@ function tick(now: number) {
       if (v.canvas.width !== vw || v.canvas.height !== vh) [v.canvas.width, v.canvas.height] = [vw, vh];
       v.ctx.imageSmoothingQuality = "high";
       v.ctx.drawImage(canvas, (w - sw) >> 1, ch - h + ((h - sh) >> 1), sw, sh, 0, 0, vw, vh);
+      v.drawn = still(v);
     }
   }
 }

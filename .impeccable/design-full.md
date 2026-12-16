@@ -1015,17 +1015,37 @@ other person has selected is drawn row by row in their ring colour at 30%, under
 One picture or GLSL shader, or several of the built-in shaders together, behind the whole window: title bar, activity bar, sidebar, tab bar,
 terminals and status bar alike, detached tab windows too. It is one fixed layer
 (`.window-backdrop`, z-index -1, mounted by `TitleBar.svelte`; `Backdrop.svelte` takes no props)
-and shows through the panels at the strength set (a range of 5–95% in steps of 5, 25% by
-default, with a reset button as other sliders have; `BackgroundPicker.svelte`, in Settings ›
+and shows through the panels at the strength set ("Visibility" in the interface: 10, 25, 50 or 80%, 25% by
+default; `BackgroundPicker.svelte`, in Settings ›
 Appearance). It is every workspace's, or a workspace's own while you're in it (`backgroundOf` in
 `ui/lib/backdrop.ts`). A flat button under the pointer is the `raised` or `hover` tint, as on a
 Transparent window. A picture fills the window by default, cut to fit; it can also stretch, fit
 whole, tile at its size, or sit centred at its size (`FITS`). A shader always fills. The app
 brings its own (`ui/lib/shaders.ts`, files in `assets/shaders`): black and white, the negative on
 light (Liquid metal and Star nest keep their own colours in both), always moving, drawn at full resolution and 60 frames a second, and calm enough for text at
-25%. The picker shows each one running on a tile of 144 by 89px over its name, `picked` when in
-use. Shaders can move with what the computer plays (`sound.ts`, off by default): on the beat they run
-faster, come a little nearer and light up, each effect with its own checkbox, slider and reset button.
+25%. The picker is a row of kinds (Nothing, Built-in shaders, Your own file: joined buttons in a
+well, the picked one `picked`), and only what belongs to the picked kind shows under it. Since the
+Settings window covers the terminals, one is shown above, 207px tall (nine lines): sample text in the colour
+scheme in effect, over the background at its strength, let through as a real
+terminal lets it. It stays in view while the settings under it scroll, the sound's too, in a window
+at least 610px tall. The schemes are tiles under it (`SchemePicker.svelte`: three lines in the scheme's
+colours on its ground, a 2px `gold-fill` border on the picked one) beside Auto / Pick one; the + tile
+opens the import rows. The built-in ones are small square tiles, all in
+one row where there's room, still but for the one pointed at, which runs and is named above them.
+The strength ("Visibility") is in the preview's corner, across from the text: four small bars to
+click (`Levels.svelte`: 19 by 5px, `gold-fill` up to the one picked, with 21 by 34px around each that
+takes the click; Faint, Low, Mid and High are only their tooltips). With more than one workspace, joined
+buttons say whose background it is. Taking a background away, or picking a tile over a file of your own, has an Undo.
+Shaders can move with what the computer plays (`sound.svelte.ts`, `SoundPicker.svelte`, off by
+default), in every workspace: on the beat they run faster, come a little nearer and light up, and they
+run faster when it's loud. Each effect is a card across the full width, four in a row or two by
+two: a small picture that does what the effect does (arrows, frames coming nearer, dots lighting up; grey,
+`gold-fill` as far as the music drives it), and under it one word and three of the same bars (Mid is as made). The
+picture is a button that turns the effect off and on again, as strong as it was: it says "Turn off" or
+"Turn on" when pointed at, and one that's off is dimmed under the word "Off". Its tooltip says the rest. With nothing
+playing the pictures rest, and the one pointed at shows its effect to a beat of its own; picking a
+strength shows it on the background itself for three seconds. A line says
+when nothing is heard.
 Each tile turns its own on and off, and of several the brightest shows at each pixel (the
 darkest on light), so text reads as well over many as over one. The tiles keep still under reduced motion. The title
 bar's centre field is `rgba(var(--deep-rgb), var(--chrome-alpha))` in both themes, so it is

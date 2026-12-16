@@ -435,6 +435,22 @@ button.selected {
   color: var(--gold);
 }
 
+/* one of a few: joined in a well */
+.seg {
+  display: inline-flex;
+  border: 1px solid var(--line);
+  border-radius: var(--r-control);
+  background: rgba(var(--deep-rgb), 1);
+}
+.seg button {
+  min-height: calc(var(--control) - 2px);
+  border-radius: calc(var(--r-control) - 1px);
+}
+.seg button:not(.selected, :hover) {
+  background: none;
+  color: var(--weak);
+}
+
 button.flat {
   background: transparent;
 }
@@ -560,11 +576,15 @@ input[type="range"]::-webkit-slider-runnable-track {
   --at: calc(13px / 2 + (100% - 13px) * var(--f, 0));
   height: 5px;
   border-radius: var(--r-control);
-  background: linear-gradient(to right, var(--gold-fill) var(--at), var(--hover) var(--at));
+  background: linear-gradient(var(--way, to right), var(--gold-fill) var(--at), var(--hover) var(--at));
 }
 /* off, it keeps its fill in grey, as a native slider does, so its value still shows */
 input[type="range"]:disabled::-webkit-slider-runnable-track {
-  background: linear-gradient(to right, color-mix(in srgb, var(--weak) 55%, var(--hover)) var(--at), var(--hover) var(--at));
+  background: linear-gradient(var(--way, to right), color-mix(in srgb, var(--weak) 55%, var(--hover)) var(--at), var(--hover) var(--at));
+}
+/* right to left the knob starts on the right, and the fill with it */
+[dir="rtl"] input[type="range"] {
+  --way: to left;
 }
 input[type="range"]::-webkit-slider-thumb {
   appearance: none;

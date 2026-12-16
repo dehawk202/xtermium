@@ -150,7 +150,7 @@ const HARD: f32 = 0.25;
 const SHARE: f32 = 0.6;
 const APART: u32 = 38;
 
-/// How many steps before a beat it's said: the page swells up to it (ui/lib/sound.ts).
+/// How many steps before a beat it's said: the page swells up to it (ui/lib/sound.svelte.ts).
 const LEAD: i32 = 4;
 
 impl Beat {

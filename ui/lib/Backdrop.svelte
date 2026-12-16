@@ -4,7 +4,7 @@
   // colour) at `--picture-alpha`, and the panels over it are as see-through as on a Transparent
   // window (api.ts `seeThrough`), so it shows at its strength everywhere. The workspace in use
   // shows its own when it has one (backdrop.ts `backgroundOf`).
-  import { backgroundOf } from "./backdrop";
+  import { backgroundOf, LAID } from "./backdrop";
   import { show } from "./shader";
   import { builtIn } from "./shaders";
   import { app, backdrop, loadBackdrop } from "./state.svelte";
@@ -15,19 +15,11 @@
   /** Several shaders are one text, with a NUL between two (no shader has one): the same ones stay
    *  the same value, so nothing starts over when another setting changes. */
   const data = $derived(b?.kind ? builtIn(b).join("\0") || backdrop.data : "");
-  /** A picture's position, size and repeat for each way it fits (src/settings.rs `FITS`). */
-  const FIT: Record<string, string> = {
-    fill: "center / cover no-repeat",
-    stretch: "0 0 / 100% 100% no-repeat",
-    fit: "center / contain no-repeat",
-    tile: "0 0 / auto repeat",
-    center: "center / auto no-repeat",
-  };
 </script>
 
 {#if b && data}
   {#if b.kind === "image"}
-    <div class="window-backdrop" style:background="url('{data}') {FIT[b.fit] ?? FIT.fill}"></div>
+    <div class="window-backdrop" style:background="url('{data}') {LAID[b.fit]}"></div>
   {:else}
     {#key data}<canvas class="window-backdrop" {@attach (el) => show(el, data.split("\0"))}></canvas>{/key}
   {/if}

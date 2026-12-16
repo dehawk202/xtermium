@@ -1,5 +1,5 @@
 //! How loud what the computer plays is right now, for backgrounds that move with it (a test still:
-//! ui/lib/sound.ts). It listens to what goes to the speakers, never to a microphone, and tells the windows
+//! ui/lib/sound.svelte.ts). It listens to what goes to the speakers, never to a microphone, and tells the windows
 //! four numbers sixty times a second: bass, middle, treble and beat, each 0 to 1. The sound itself
 //! is dropped as soon as it's measured.
 //!

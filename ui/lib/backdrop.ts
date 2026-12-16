@@ -1,6 +1,15 @@
 // The window's background and see-through, worked out (api.ts `seeThrough` and Backdrop.svelte
 // apply them). Nothing here touches the page, so `npm test` runs it.
-import type { Background, Settings } from "./api";
+import type { Background, Fit, Settings } from "./api";
+
+/** A picture's position, size and repeat for each way it fits (src/settings.rs `FITS`). */
+export const LAID: Record<Fit, string> = {
+  fill: "center / cover no-repeat",
+  stretch: "0 0 / 100% 100% no-repeat",
+  fit: "center / contain no-repeat",
+  tile: "0 0 / auto repeat",
+  center: "center / auto no-repeat",
+};
 
 /** How much of the see-through the window's ground takes: it lets through (1 - opacity) to this
  *  power, the panel on it the rest. Nearly all of it: the ground is the work area's own colour in
